@@ -1,0 +1,17 @@
+name = "notification-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[[kv_namespaces]]
+binding = "NOTIFICATIONS_KV"
+id = "YOUR_ID_HERE"
+preview_id = "YOUR_PREVIEW_ID_HERE"
+
+[vars]
+MAX_NOTIFICATIONS_PER_CHANNEL = "1000"
+DEFAULT_TTL_SECONDS = "604800"
+MAX_TTL_SECONDS = "2592000"
+UI_USERNAME = "admin"
+UI_PASSWORD = "changeme"
+UI_PATH = "/"
+API_KEY = ""
