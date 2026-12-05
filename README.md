@@ -98,6 +98,10 @@ sdk/e2e/run.sh                   # every SDK against a local Worker
 | `test/` | Test suite |
 | `sdk/` | Client SDKs: JavaScript/TypeScript, Dart/Flutter, Kotlin, Python, Go, Rust, PHP, WordPress (see [`sdk/README.md`](sdk/README.md)) |
 
+### Releases
+
+Each version has a [GitHub release](https://github.com/iprodev/CF-Notification-Manager/releases) with every SDK as a zip file, `openapi.json`, `llms-full.txt` and checksums. To publish one, add a section for the new version to [`CHANGELOG.md`](CHANGELOG.md) and raise `version` in `package.json` (and in the SDKs). When that reaches `main`, the Release workflow tags the commit and publishes the release with the changelog section as its notes. **Actions → Release → Run workflow** does the same by hand, also for an older commit.
+
 ## Upgrading from version 1
 
 Version 2 replaces Workers KV with a Durable Object and changes a few behaviours, including tokens, `/broadcast` and the admin path. Data stored in KV is not migrated. See [Changes in version 2](docs/guide.md#changes-in-version-2).

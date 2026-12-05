@@ -1,0 +1,175 @@
+# Publishes a GitHub release with the SDKs as zip files, the OpenAPI spec and the docs for agents.
+#
+# - Automatically: when a change to package.json reaches main with a version that has no tag yet.
+# - By hand: Actions → Release → Run workflow (optionally with a version and the commit to tag).
+#
+# The notes come from the matching section of CHANGELOG.md. The tag is created here, in the same
+# run, because tags pushed with GITHUB_TOKEN do not start other workflows.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, e.g. 2.4.0 (empty: the version in package.json at the commit)'
+        default: ''
+      ref:
+        description: 'Commit on main to tag (empty: the latest commit)'
+        default: ''
+      latest:
+        description: 'Mark as the latest release'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+# One release at a time; a queued run is never cancelled by a newer one.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Work out the version and the commit
+        id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse --verify "${INPUT_REF:-HEAD}^{commit}")
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::$commit is not on main"; exit 1
+          fi
+          if [ -n "$INPUT_VERSION" ]; then
+            version="${INPUT_VERSION#v}"
+          else
+            version=$(git show "$commit:package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).version))')
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Not a version: $version"; exit 1
+          fi
+          tag="v$version"
+          skip=false
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            if [ "$EVENT" = push ]; then
+              echo "$tag exists already; nothing to release."
+              skip=true
+            elif [ "$(git rev-parse "$tag^{commit}")" != "$commit" ]; then
+              echo "::error::$tag already points to another commit"; exit 1
+            fi
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "commit=$commit"
+            echo "skip=$skip"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build the release files
+        if: steps.v.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+          COMMIT: ${{ steps.v.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # Each SDK as a zip, exactly as it is in the repository at that commit.
+          for dir in $(git ls-tree -d --name-only "$COMMIT" sdk/); do
+            name=$(basename "$dir")
+            [ "$name" = e2e ] && continue
+            git archive --format=zip --prefix="cf-notifications-$name/" \
+              -o "dist/cf-notifications-sdk-$name-$TAG.zip" "$COMMIT:$dir"
+          done
+          # The OpenAPI spec and the agent docs, built from the docs at that commit.
+          git worktree add --detach "$RUNNER_TEMP/src" "$COMMIT"
+          (cd "$RUNNER_TEMP/src" && npm ci --no-audit --no-fund && node scripts/build-docs.mjs)
+          cp "$RUNNER_TEMP/src/public/openapi.json" dist/openapi.json
+          cp "$RUNNER_TEMP/src/public/llms-full.txt" dist/llms-full.txt
+          (cd dist && sha256sum -- * > sha256sums.txt)
+          ls -l dist
+
+      - name: Write the release notes
+        if: steps.v.outputs.skip != 'true'
+        id: notes
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          TAG: ${{ steps.v.outputs.tag }}
+          COMMIT: ${{ steps.v.outputs.commit }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # The section "## [x.y.z]" of CHANGELOG.md on main, up to the next "## [".
+          awk -v v="$VERSION" '
+            index($0, "## [" v "]") == 1 { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > section.md
+          title=$(grep -m1 -v '^[[:space:]]*$' section.md | sed 's/[.[:space:]]*$//' || true)
+          if [ -n "$title" ]; then
+            # The first line is the title; the rest is the body.
+            awk -v t="$title" 'done || index($0, t) != 1 { print; next } { done = 1 }' section.md > notes.md
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No CHANGELOG.md section for $VERSION; GitHub will list the merged pull requests."
+            : > notes.md
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+          fi
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$COMMIT^" 2>/dev/null || true)
+          {
+            echo
+            echo "### Files"
+            echo
+            echo "- \`cf-notifications-sdk-<language>-$TAG.zip\`: each SDK (JavaScript, Python, Go, PHP, WordPress, Dart, Kotlin, Rust) as in the repository."
+            echo "- \`openapi.json\`: the OpenAPI 3.1 spec. \`llms-full.txt\`: the full docs as Markdown, for AI agents."
+            echo "- \`sha256sums.txt\`: checksums."
+            echo
+            echo "Deploy with the guide in the README: fork the repository and run the Deploy workflow, or \`npm run deploy\`."
+            if [ -n "$prev" ]; then
+              echo
+              echo "**Full changes:** https://github.com/$REPO/compare/$prev...$TAG"
+            fi
+          } >> notes.md
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+          cat notes.md
+
+      - name: Tag and publish
+        if: steps.v.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.v.outputs.tag }}
+          COMMIT: ${{ steps.v.outputs.commit }}
+          TITLE: ${{ steps.notes.outputs.title }}
+          GENERATE: ${{ steps.notes.outputs.generate }}
+          LATEST: ${{ github.event_name == 'push' || inputs.latest }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git -c user.name="iProDev" -c user.email="chavroka@gmail.com" tag -a "$TAG" "$COMMIT" -m "$TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+          name="$TAG"
+          [ -n "$TITLE" ] && name="$TAG: $TITLE"
+          extra=()
+          [ "$GENERATE" = true ] && extra+=(--generate-notes) # the notes file is put before the generated list
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$name" --notes-file notes.md --latest="$LATEST"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$name" --notes-file notes.md --latest="$LATEST" "${extra[@]}"
+          fi
