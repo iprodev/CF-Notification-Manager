@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
+
+import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'client.dart';
 import 'errors.dart';
@@ -69,11 +72,15 @@ class FeedSync {
       rounds++;
     } while (page.hasMore && rounds < 50);
 
-    final now = DateTime.now().millisecondsSinceEpoch;
-    _items.removeWhere((_, n) => n.expiresAt <= now);
     _pollAfter = page.pollAfter;
     _missing = page.missing;
+    return _diff(before);
+  }
 
+  /// Drops expired items and describes what changed since [before].
+  SyncResult _diff(Map<String, CfNotification> before) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _items.removeWhere((_, n) => n.expiresAt <= now);
     final added = <CfNotification>[];
     final updated = <CfNotification>[];
     _items.forEach((id, n) {
@@ -161,6 +168,138 @@ class FeedSync {
     );
     return controller.stream;
   }
+
+  /// Real-time version of [watch]: one WebSocket to `/ws` receives every change as
+  /// it happens (one request per connection instead of one per poll).
+  ///
+  /// Emits after the first sync and whenever something changed. Reconnects with
+  /// exponential backoff and resumes from the last cursor; sends a `ping`
+  /// heartbeat. Pausing the subscription closes the socket, resuming reconnects
+  /// and catches up. Connection problems are emitted as stream errors.
+  Stream<SyncResult> live({Duration heartbeat = const Duration(minutes: 4)}) {
+    late StreamController<SyncResult> controller;
+    WebSocketChannel? channel;
+    StreamSubscription<dynamic>? socketSub;
+    Timer? reconnectTimer;
+    Timer? heartbeatTimer;
+    Timer? pongTimer;
+    var cancelled = false;
+    var retry = 0;
+    var first = true;
+    var before = Map<String, CfNotification>.of(_items);
+
+    void closeSocket() {
+      heartbeatTimer?.cancel();
+      pongTimer?.cancel();
+      socketSub?.cancel();
+      channel?.sink.close();
+      heartbeatTimer = pongTimer = null;
+      socketSub = null;
+      channel = null;
+    }
+
+    late void Function() connect;
+
+    void scheduleReconnect() {
+      if (cancelled || controller.isPaused) return;
+      final delay =
+          Duration(milliseconds: math.min(1000 * math.pow(2, retry).toInt(), 60000) + math.Random().nextInt(1000));
+      retry++;
+      reconnectTimer?.cancel();
+      reconnectTimer = Timer(delay, connect);
+    }
+
+    void onMessage(dynamic raw) {
+      final text = raw is String ? raw : utf8.decode(raw as List<int>);
+      if (text == 'pong') {
+        pongTimer?.cancel();
+        return;
+      }
+      final Object? msg;
+      try {
+        msg = jsonDecode(text);
+      } on FormatException {
+        return;
+      }
+      if (msg is! Map || (msg['type'] != 'sync' && msg['type'] != 'changes')) return;
+      retry = 0;
+      final data = (msg['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+      final meta = (msg['meta'] as Map?)?.cast<String, dynamic>() ?? const {};
+      _apply(FeedResult(
+        items: ((data['items'] as List?) ?? const [])
+            .map((n) => CfNotification.fromJson((n as Map).cast<String, dynamic>()))
+            .toList(),
+        deleted: _maps(data['deleted']),
+        cleared: _maps(data['cleared']),
+        cursor: '${meta['cursor'] ?? _cursor ?? ''}',
+        hasMore: meta['hasMore'] == true,
+        reset: meta['reset'] == true,
+        missing: ((meta['missing'] as List?) ?? const []).cast<String>(),
+        pollAfter: _pollAfter,
+      ));
+      if (msg['type'] == 'sync') {
+        _missing = ((meta['missing'] as List?) ?? const []).cast<String>();
+        if (meta['hasMore'] == true) return; // more catch-up pages follow
+      }
+      final result = _diff(before);
+      before = Map.of(_items);
+      if (!cancelled && (first || result.changed)) controller.add(result);
+      first = false;
+    }
+
+    connect = () {
+      reconnectTimer = null;
+      if (cancelled || controller.isPaused || channel != null) return;
+      final base = Uri.parse(client.baseUrl);
+      final uri = base.replace(
+        scheme: base.scheme == 'https' ? 'wss' : 'ws',
+        path: '${base.path}/ws',
+        queryParameters: {
+          'channels': channels.join(','),
+          if (_cursor != null && _cursor!.isNotEmpty) 'since': _cursor!
+        },
+      );
+      final ch = WebSocketChannel.connect(uri);
+      channel = ch;
+      ch.ready.then((_) {
+        if (channel != ch) return;
+        heartbeatTimer = Timer.periodic(heartbeat, (_) {
+          ch.sink.add('ping');
+          pongTimer = Timer(const Duration(seconds: 15), () => ch.sink.close());
+        });
+      }, onError: (Object e) {});
+      socketSub = ch.stream.listen(
+        onMessage,
+        onError: (Object e, StackTrace st) {
+          if (!cancelled) controller.addError(NotificationApiException('NETWORK_ERROR', '$e'), st);
+        },
+        onDone: () {
+          if (channel != ch) return;
+          closeSocket();
+          scheduleReconnect();
+        },
+        cancelOnError: false,
+      );
+    };
+
+    controller = StreamController<SyncResult>(
+      onListen: () => connect(),
+      onPause: () {
+        reconnectTimer?.cancel();
+        closeSocket();
+      },
+      onResume: () => connect(),
+      onCancel: () {
+        cancelled = true;
+        reconnectTimer?.cancel();
+        closeSocket();
+      },
+    );
+    return controller.stream;
+  }
+
+  static List<Map<String, String>> _maps(Object? list) =>
+      ((list as List?) ?? const []).map((m) => (m as Map).map((k, v) => MapEntry('$k', '$v'))).toList();
 
   static bool _sameChannels(List<String> a, List<String> b) {
     if (a.length != b.length) return false;

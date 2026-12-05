@@ -4,6 +4,7 @@ A self-hosted notification API on Cloudflare Workers. You publish notifications 
 
 Runs entirely on a free Cloudflare account, without a domain.
 
+- **Real time:** a WebSocket at `/ws` pushes every change the moment it happens. A client stays connected all day for a handful of requests, and the admin panel uses it too.
 - **Incremental sync:** `GET /feed?channels=a,b&since=<cursor>` returns only what changed across up to 50 channels in a single request.
 - **Strongly consistent storage:** a SQLite-backed Durable Object with exact counters, stable pagination and automatic expiry.
 - **Safe content:** HTML bodies are sanitized on the server, and every notification also carries a plain-text `bodyText`.

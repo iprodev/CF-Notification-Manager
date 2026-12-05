@@ -27,13 +27,15 @@ val sync = client.sync(listOf("my-shop", "server-alerts"), saved)
 
 lifecycleScope.launch {
     repeatOnLifecycle(Lifecycle.State.STARTED) {          // cancelled while in the background
-        sync.watch(onError = { Log.w("nm", it) }).collect { result ->
+        sync.live(onError = { Log.w("nm", it) }).collect { result ->   // WebSocket; watch() polls instead
             prefs.edit().putString("nm", NotificationClient.json.encodeToString(FeedSyncState.serializer(), sync.state)).apply()
             adapter.submitList(result.notifications)
         }
     }
 }
 ```
+
+`live()` keeps a WebSocket open, with OkHttp sending protocol pings every minute, so updates arrive instantly. It reconnects with backoff and resumes from the cursor. `watch()` polls `/feed` instead.
 
 ## Publish (server side)
 

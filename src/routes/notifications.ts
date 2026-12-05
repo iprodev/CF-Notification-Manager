@@ -34,6 +34,38 @@ notificationRoutes.get('/feed', async (c) => {
   });
 });
 
+/**
+ * Real-time: a WebSocket that first sends the same catch-up pages as /feed
+ * ("sync" messages) and then pushes every change ("changes" messages).
+ */
+notificationRoutes.get('/ws', async (c) => {
+  if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') {
+    throw new ApiError(
+      426,
+      'UPGRADE_REQUIRED',
+      'Connect with a WebSocket client (Upgrade: websocket); use GET /feed for plain HTTP',
+      undefined,
+      { Upgrade: 'websocket' },
+    );
+  }
+  const parsed = feedQuerySchema.safeParse(c.req.query());
+  if (!parsed.success) throw validationError(parsed.error, 'INVALID_QUERY');
+  const { channels, since } = parsed.data;
+
+  const params = new URLSearchParams({ channels: channels.join(',') });
+  if (since !== undefined) params.set('since', String(since));
+  const res = await hub(c.env).fetch(new Request(`https://hub/ws?${params}`, { headers: { Upgrade: 'websocket' } }));
+  if (res.status !== 101 || !res.webSocket) {
+    if (res.status === 503) {
+      throw new ApiError(503, 'UNAVAILABLE', 'Too many open connections; retry later or poll /feed', undefined, {
+        'Retry-After': res.headers.get('Retry-After') ?? '60',
+      });
+    }
+    throw new ApiError(500, 'INTERNAL_ERROR', 'Could not open the real-time connection');
+  }
+  return new Response(null, { status: 101, webSocket: res.webSocket });
+});
+
 notificationRoutes.get('/notifications/:channel', async (c) => {
   const channel = parseChannel(c.req.param('channel'));
   const parsed = listQuerySchema.safeParse(c.req.query());

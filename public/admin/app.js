@@ -3,7 +3,10 @@
 'use strict';
 
 var TOKEN_KEY = 'nm.session';
-var REFRESH_MS = 60000;
+// Counts are refreshed after live events; this slower poll only picks up channels created elsewhere.
+var REFRESH_MS = 5 * 60000;
+var HEARTBEAT_MS = 4 * 60000;
+var MAX_LIVE_CHANNELS = 50;
 var QUILL_TOOLBAR = [
   ['bold', 'italic', 'underline'],
   [{ list: 'ordered' }, { list: 'bullet' }],
@@ -64,6 +67,17 @@ function notifApp() {
     editQuill: null,
     _timer: null,
 
+    // Real-time
+    liveState: 'off', // off | connecting | live
+    _ws: null,
+    _wsChannels: '',
+    _wsCursor: null,
+    _wsRetry: 0,
+    _wsTimer: null,
+    _wsHeartbeat: null,
+    _wsPongTimer: null,
+    _countsTimer: null,
+
     async init() {
       var stored = storageGet(TOKEN_KEY);
       if (stored) {
@@ -73,7 +87,15 @@ function notifApp() {
       }
       var self = this;
       document.addEventListener('visibilitychange', function () {
-        if (document.visibilityState === 'visible' && self.authenticated) self.loadChannels();
+        if (!self.authenticated) return;
+        if (document.visibilityState === 'visible') {
+          self.loadChannels();
+        } else {
+          self.closeLive(); // no open sockets in background tabs
+        }
+      });
+      window.addEventListener('online', function () {
+        if (self.authenticated) self.openLive(true);
       });
     },
 
@@ -140,6 +162,8 @@ function notifApp() {
     },
 
     endSession() {
+      this.closeLive();
+      this._wsCursor = null;
       storageSet(TOKEN_KEY, null);
       this.authToken = null;
       this.authenticated = false;
@@ -167,6 +191,7 @@ function notifApp() {
       this.channelsLoading = true;
       try {
         this.channels = (await this.api('GET', '/channels')).data;
+        this.openLive(false);
       } catch (e) {
         this.fail(e, 'Failed to load channels');
       } finally {
@@ -206,6 +231,95 @@ function notifApp() {
       } finally {
         this.notifLoading = false;
       }
+    },
+
+    // ── Real-time ─────────────────────────────────────────────────────────
+
+    /** Opens (or re-opens when the channel list changed) the WebSocket for all channels. */
+    openLive(force) {
+      if (typeof WebSocket === 'undefined' || document.visibilityState === 'hidden') return;
+      var names = this.channels.map(function (c) { return c.name; }).slice(0, MAX_LIVE_CHANNELS).join(',');
+      if (!names) { this.closeLive(); return; }
+      if (!force && this._ws && this._wsChannels === names) return;
+      if (this._wsChannels !== names) this._wsCursor = null; // a cursor belongs to one channel set
+      this.closeLive();
+      this._wsChannels = names;
+
+      var url = new URL('/ws', window.location.href);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      url.searchParams.set('channels', names);
+      if (this._wsCursor) url.searchParams.set('since', this._wsCursor);
+
+      var self = this;
+      var ws = new WebSocket(url.toString());
+      this._ws = ws;
+      this.liveState = 'connecting';
+      var catchingUp = Boolean(this._wsCursor);
+
+      ws.onopen = function () {
+        self._wsRetry = 0;
+        self.liveState = 'live';
+        self._wsHeartbeat = setInterval(function () {
+          if (ws.readyState !== 1) return;
+          ws.send('ping');
+          self._wsPongTimer = setTimeout(function () { ws.close(); }, 15000);
+        }, HEARTBEAT_MS);
+      };
+      ws.onmessage = function (event) {
+        if (event.data === 'pong') { clearTimeout(self._wsPongTimer); return; }
+        var msg;
+        try { msg = JSON.parse(event.data); } catch (e) { return; }
+        if (msg.meta && msg.meta.cursor) self._wsCursor = msg.meta.cursor;
+        // The first snapshot duplicates what the panel already loaded over HTTP.
+        if (msg.type === 'changes' || (msg.type === 'sync' && catchingUp)) self.applyLive(msg.data, msg.meta);
+      };
+      ws.onclose = function () {
+        if (self._ws !== ws) return;
+        self.cleanupLive();
+        if (!self.authenticated || document.visibilityState === 'hidden') return;
+        var delay = Math.min(1000 * Math.pow(2, self._wsRetry++), 60000) + Math.random() * 1000;
+        self._wsTimer = setTimeout(function () { self.openLive(true); }, delay);
+      };
+    },
+
+    cleanupLive() {
+      clearInterval(this._wsHeartbeat);
+      clearTimeout(this._wsPongTimer);
+      this._ws = null;
+      this.liveState = 'off';
+    },
+
+    closeLive() {
+      clearTimeout(this._wsTimer);
+      var ws = this._ws;
+      this.cleanupLive();
+      if (ws) { ws.onclose = null; try { ws.close(1000); } catch (e) { /* ignore */ } }
+    },
+
+    /** Applies a live change set to the open channel and schedules a counts refresh. */
+    applyLive(data, meta) {
+      var sel = this.selectedChannel;
+      if (meta && meta.reset && sel) { this.reloadNotifications(); }
+      else if (sel) {
+        var self = this;
+        var cleared = (data.cleared || []).some(function (c) { return c.channel === sel; });
+        if (cleared) this.notifications = [];
+        var gone = {};
+        (data.deleted || []).forEach(function (d) { if (d.channel === sel) gone[d.id] = true; });
+        var list = this.notifications.filter(function (n) { return !gone[n.id]; });
+        (data.items || []).forEach(function (n) {
+          if (n.channel !== sel) return;
+          var i = list.findIndex(function (x) { return x.id === n.id; });
+          if (i >= 0) { list[i] = n; return; }
+          if (self.filterType && n.type !== self.filterType) return;
+          if (self.filterOrder === 'desc') list.unshift(n);
+          else if (!self.notifHasMore) list.push(n);
+        });
+        this.notifications = list;
+      }
+      var me = this;
+      clearTimeout(this._countsTimer);
+      this._countsTimer = setTimeout(function () { me.loadChannels(); }, 3000);
     },
 
     // ── Editors ───────────────────────────────────────────────────────────

@@ -1,6 +1,6 @@
 # Dart / Flutter SDK
 
-Works in Flutter (Android, iOS, web, desktop) and plain Dart. Its only dependency is `package:http`.
+Works in Flutter (Android, iOS, web, desktop) and plain Dart. It depends only on `package:http` and `package:web_socket_channel`.
 
 ```yaml
 dependencies:
@@ -27,7 +27,7 @@ class _InboxState extends State<Inbox> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     final saved = prefs.getString('nm');                  // shared_preferences
     sync = client.sync(['my-shop'], state: saved == null ? null : jsonDecode(saved));
-    sub = sync.watch().listen((r) {
+    sub = sync.live().listen((r) {                       // WebSocket; use watch() to poll instead
       prefs.setString('nm', jsonEncode(sync.toJson()));
       setState(() => items = r.notifications);
     }, onError: (e) => debugPrint('$e'));
@@ -53,7 +53,7 @@ class _InboxState extends State<Inbox> with WidgetsBindingObserver {
 }
 ```
 
-A paused subscription makes no requests. While the app is open, the stream syncs every `pollAfter` seconds and emits only when something changed. Use `bodyText` for plain text; for rich text, render `body` with an HTML widget that sanitizes its input.
+A paused subscription closes the socket and makes no requests. Resuming reconnects and catches up from the cursor. `live()` emits as soon as something changes; `watch()` polls `/feed` every `pollAfter` seconds instead. Use `bodyText` for plain text; for rich text, render `body` with an HTML widget that sanitizes its input.
 
 ## Publish (from a server or a Dart CLI)
 

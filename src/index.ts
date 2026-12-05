@@ -25,6 +25,7 @@ export const ROUTES: ReadonlyArray<{ method: string; path: string; auth: boolean
   { method: 'POST', path: '/notify', auth: true },
   { method: 'POST', path: '/broadcast', auth: true },
   { method: 'GET', path: '/feed', auth: false },
+  { method: 'GET', path: '/ws', auth: false },
   { method: 'GET', path: '/notifications/:channel', auth: false },
   { method: 'DELETE', path: '/notifications/:channel', auth: true },
   { method: 'GET', path: '/notifications/:channel/:id', auth: false },
@@ -32,7 +33,7 @@ export const ROUTES: ReadonlyArray<{ method: string; path: string; auth: boolean
   { method: 'DELETE', path: '/notifications/:channel/:id', auth: true },
 ];
 
-const PUBLIC_READ = /^\/(feed|health|notifications\/[^/]+(\/[^/]+)?)\/?$/;
+const PUBLIC_READ = /^\/(feed|ws|health|notifications\/[^/]+(\/[^/]+)?)\/?$/;
 export const publicLimiter = new FixedWindowLimiter(60_000);
 
 function isPublicRead(c: AppContext): boolean {
