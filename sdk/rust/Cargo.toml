@@ -1,0 +1,19 @@
+[package]
+name = "cf-notifications"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Client for the Notification Manager API on Cloudflare Workers: incremental sync and publishing."
+license = "MIT"
+repository = "https://github.com/iprodev/CF-Notification-Manager"
+keywords = ["notifications", "cloudflare", "sdk", "client"]
+categories = ["api-bindings", "web-programming::http-client"]
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }

@@ -1,26 +1,42 @@
 /**
- * Cloudflare Worker Notification API — JavaScript Client SDK
+ * Notification Manager API — JavaScript SDK (v2)
  *
- * Read-only client for polling notifications from a channel.
- * No API key required — GET /notifications/:channel is public.
+ * Zero dependencies. Works in browsers, Node.js 18+, Deno, Bun and Cloudflare Workers.
  *
- * Works in Node.js 18+ (native fetch) and modern browsers.
+ * Reading is public; writing needs an API key.
  *
- * @example
+ * @example Keep a list of notifications in sync (one request per poll for all channels)
  * import { NotificationClient } from './NotificationClient.js';
- *
  * const client = new NotificationClient('https://your-worker.workers.dev');
- * const { data } = await client.getNotifications('my-app');
+ * const sync = client.sync(['my-shop', 'server-alerts']);
+ * const stop = sync.watch((result) => render(result.notifications));
+ *
+ * @example Publish (server side only — never ship your API key to browsers)
+ * const admin = new NotificationClient(url, { apiKey: process.env.API_KEY });
+ * await admin.notify({ channel: 'my-shop', title: 'New order', body: 'Order #1042', format: 'text' },
+ *                    { idempotencyKey: 'order-1042' });
  */
 
-// ─── Custom error ─────────────────────────────────────────────────────────────
+export const SDK_VERSION = '2.0.0';
+
+// ─── Errors ───────────────────────────────────────────────────────────────────
 
 export class NotificationAPIError extends Error {
-  constructor(code, message, httpStatus = 0) {
+  /**
+   * @param {string} code      API error code (e.g. INVALID_BODY) or TIMEOUT / NETWORK_ERROR / PARSE_ERROR
+   * @param {string} message
+   * @param {{ status?: number, details?: {path: string, message: string}[], retryAfter?: number }} [extra]
+   */
+  constructor(code, message, extra = {}) {
     super(`[${code}] ${message}`);
-    this.name       = 'NotificationAPIError';
-    this.code       = code;
-    this.httpStatus = httpStatus;
+    this.name = 'NotificationAPIError';
+    this.code = code;
+    this.status = extra.status ?? 0;
+    /** @deprecated use `status` */
+    this.httpStatus = this.status;
+    this.details = extra.details ?? [];
+    /** Seconds to wait before retrying (from Retry-After), when the server sent one. */
+    this.retryAfter = extra.retryAfter;
   }
 }
 
@@ -28,110 +44,82 @@ export class NotificationAPIError extends Error {
 
 export class NotificationClient {
   /**
-   * @param {string} baseUrl   Base URL of the Cloudflare Worker
+   * @param {string} baseUrl  Origin of the Worker, e.g. https://name.account.workers.dev
    * @param {object} [opts]
-   * @param {number} [opts.timeoutMs=10000]
+   * @param {string} [opts.apiKey]     Needed only for write methods.
+   * @param {number} [opts.timeoutMs=15000]
+   * @param {typeof fetch} [opts.fetch] Custom fetch implementation.
+   * @param {Record<string, string>} [opts.headers] Extra headers for every request.
    */
-  constructor(baseUrl, { timeoutMs = 10_000 } = {}) {
-    this._baseUrl   = baseUrl.replace(/\/$/, '');
+  constructor(baseUrl, { apiKey, timeoutMs = 15_000, fetch: fetchImpl, headers } = {}) {
+    if (!baseUrl) throw new TypeError('baseUrl is required');
+    this._baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this._apiKey = apiKey;
     this._timeoutMs = timeoutMs;
+    this._fetch = fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this._headers = headers ?? {};
   }
 
-  // ─── Read operations ───────────────────────────────────────────────────────
+  // ─── Reading (public) ──────────────────────────────────────────────────────
 
   /**
-   * List notifications for a channel.
-   *
+   * Incremental sync for up to 50 channels in one request.
+   * Without `since` you get a snapshot; with `since` only changes.
+   * @param {string[]} channels
+   * @param {{ since?: string, limit?: number }} [opts]
+   * @returns {Promise<FeedResult>}
+   */
+  async feed(channels, { since, limit } = {}) {
+    if (!Array.isArray(channels) || channels.length === 0) throw new TypeError('channels must be a non-empty array');
+    const params = new URLSearchParams({ channels: channels.join(',') });
+    if (since) params.set('since', String(since));
+    if (limit) params.set('limit', String(limit));
+    const { data, meta } = await this._request('GET', `/feed?${params}`);
+    return {
+      items: data.items ?? [],
+      deleted: data.deleted ?? [],
+      cleared: data.cleared ?? [],
+      cursor: meta.cursor,
+      hasMore: Boolean(meta.hasMore),
+      reset: Boolean(meta.reset),
+      missing: meta.missing ?? [],
+      pollAfter: Number(meta.pollAfter ?? 60),
+    };
+  }
+
+  /**
+   * Creates a {@link FeedSync} that keeps a local copy of the channels up to date.
+   * @param {string[]} channels
+   * @param {FeedSyncOptions} [opts]
+   */
+  sync(channels, opts) {
+    return new FeedSync(this, channels, opts);
+  }
+
+  /**
+   * One page of a channel.
    * @param {string} channel
-   * @param {object} [opts]
-   * @param {'info'|'success'|'warning'|'error'} [opts.type]
-   * @param {number}       [opts.limit=20]
-   * @param {'asc'|'desc'} [opts.order='desc']
-   * @param {string}       [opts.cursor]
-   * @returns {Promise<{ data: Notification[], meta: PageMeta }>}
+   * @param {{ type?: NotificationType, limit?: number, order?: 'asc'|'desc', cursor?: string }} [opts]
+   * @returns {Promise<{ data: Notification[], meta: { count: number, cursor?: string, hasMore: boolean } }>}
    */
   async getNotifications(channel, { type, limit = 20, order = 'desc', cursor } = {}) {
     const params = new URLSearchParams({ limit: String(limit), order });
-    if (type)   params.set('type',   type);
+    if (type) params.set('type', type);
     if (cursor) params.set('cursor', cursor);
-
-    const result = await this._request(`/notifications/${channel}?${params}`);
-    return { data: result.data ?? [], meta: result.meta ?? {} };
+    const result = await this._request('GET', `/notifications/${enc(channel)}?${params}`);
+    return { data: result.data ?? [], meta: result.meta ?? { count: 0, hasMore: false } };
   }
 
-  /**
-   * Fetch a single notification by ID.
-   * @returns {Promise<Notification>}
-   */
+  /** @returns {Promise<Notification>} */
   async getNotification(channel, id) {
-    const result = await this._request(`/notifications/${channel}/${id}`);
-    return result.data;
+    return (await this._request('GET', `/notifications/${enc(channel)}/${enc(id)}`)).data;
   }
 
-  // ─── Multi-channel ─────────────────────────────────────────────────────────
-
   /**
-   * Fetch notifications from multiple channels in parallel (Promise.all),
-   * then merge and sort by createdAt descending.
-   *
-   * Channels that fail are skipped (their errors are in `errors`).
-   * Only throws if every channel fails.
-   *
-   * @param {string[]} channels
-   * @param {object}   [opts]
-   * @param {'info'|'success'|'warning'|'error'} [opts.type]
-   * @param {number}       [opts.limit=20]
-   * @param {'asc'|'desc'} [opts.order='desc']
-   * @returns {Promise<{ notifications: Notification[], errors: string[] }>}
-   *
-   * @example
-   * const { notifications } = await client.getNotificationsFromChannels(
-   *   ['store', 'payments', 'support'],
-   *   { type: 'error', limit: 50 },
-   * );
-   */
-  async getNotificationsFromChannels(channels, { type, limit = 20, order = 'desc' } = {}) {
-    if (!channels.length) return { notifications: [], errors: [] };
-
-    const results = await Promise.allSettled(
-      channels.map(ch => this.getNotifications(ch, { type, limit, order })),
-    );
-
-    const all    = [];
-    const errors = [];
-
-    results.forEach((result, i) => {
-      if (result.status === 'fulfilled') {
-        all.push(...result.value.data);
-      } else {
-        errors.push(`[${channels[i]}] ${result.reason?.message ?? result.reason}`);
-      }
-    });
-
-    if (!all.length && errors.length) {
-      throw new NotificationAPIError('MULTI_CHANNEL_ERROR', errors.join('; '));
-    }
-
-    all.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
-
-    return { notifications: all, errors };
-  }
-
-  // ─── Pagination helper ─────────────────────────────────────────────────────
-
-  /**
-   * Async generator that yields all notifications, handling pagination automatically.
-   *
+   * Every notification of a channel, page by page.
    * @param {string} channel
-   * @param {object} [opts]
-   * @param {'info'|'success'|'warning'|'error'} [opts.type]
-   * @param {'asc'|'desc'} [opts.order='desc']
-   * @yields {Notification}
-   *
-   * @example
-   * for await (const n of client.iterateNotifications('my-app')) {
-   *   console.log(n.title);
-   * }
+   * @param {{ type?: NotificationType, order?: 'asc'|'desc' }} [opts]
+   * @returns {AsyncGenerator<Notification>}
    */
   async *iterateNotifications(channel, { type, order = 'desc' } = {}) {
     let cursor;
@@ -142,63 +130,336 @@ export class NotificationClient {
     } while (cursor);
   }
 
-  // ─── HTTP transport ────────────────────────────────────────────────────────
+  /**
+   * Newest notifications of several channels, merged and sorted newest first.
+   * Uses a single /feed request (v1 made one request per channel).
+   * @param {string[]} channels
+   * @param {{ type?: NotificationType, limit?: number }} [opts]  limit applies to the merged list (max 100)
+   * @returns {Promise<{ notifications: Notification[], errors: string[], missing: string[] }>}
+   */
+  async getNotificationsFromChannels(channels, { type, limit = 50 } = {}) {
+    if (!channels.length) return { notifications: [], errors: [], missing: [] };
+    const result = await this.feed(channels, { limit: Math.min(limit, 100) });
+    const notifications = result.items.filter((n) => !type || n.type === type).sort(newestFirst);
+    return { notifications, errors: [], missing: result.missing };
+  }
 
-  async _request(path) {
-    const url        = this._baseUrl + path;
-    const controller = new AbortController();
-    const timer      = setTimeout(() => controller.abort(), this._timeoutMs);
+  /** @returns {Promise<{ status: string, version: string }>} */
+  async health() {
+    return (await this._request('GET', '/health')).data;
+  }
 
-    let response;
+  // ─── Writing (API key required) ────────────────────────────────────────────
+
+  /**
+   * Sends a notification to one channel.
+   * @param {NotifyInput} input
+   * @param {{ idempotencyKey?: string }} [opts] Same key + same body within 24 h returns the original result.
+   * @returns {Promise<Notification>}
+   */
+  async notify(input, { idempotencyKey } = {}) {
+    return (await this._request('POST', '/notify', input, { auth: true, idempotencyKey })).data;
+  }
+
+  /**
+   * Sends the same notification to several channels (`channels`) or to all (`all: true`).
+   * @param {BroadcastInput} input
+   * @param {{ idempotencyKey?: string }} [opts]
+   * @returns {Promise<{ sent: number, channels: string[], notifications: {channel: string, id: string}[] }>}
+   */
+  async broadcast(input, { idempotencyKey } = {}) {
+    return (await this._request('POST', '/broadcast', input, { auth: true, idempotencyKey })).data;
+  }
+
+  /** @returns {Promise<Notification>} */
+  async updateNotification(channel, id, patch) {
+    return (await this._request('PATCH', `/notifications/${enc(channel)}/${enc(id)}`, patch, { auth: true })).data;
+  }
+
+  /** @returns {Promise<void>} */
+  async deleteNotification(channel, id) {
+    await this._request('DELETE', `/notifications/${enc(channel)}/${enc(id)}`, undefined, { auth: true });
+  }
+
+  /** Deletes every notification in a channel. @returns {Promise<number>} number deleted */
+  async clearChannel(channel) {
+    return (await this._request('DELETE', `/notifications/${enc(channel)}`, undefined, { auth: true })).data.deleted;
+  }
+
+  /** @returns {Promise<Channel[]>} */
+  async listChannels() {
+    return (await this._request('GET', '/channels', undefined, { auth: true })).data;
+  }
+
+  /** Idempotent. @returns {Promise<Channel>} */
+  async createChannel(name) {
+    return (await this._request('POST', '/channels', { name }, { auth: true })).data;
+  }
+
+  /** @returns {Promise<number>} notifications removed */
+  async deleteChannel(name) {
+    return (await this._request('DELETE', `/channels/${enc(name)}`, undefined, { auth: true })).data.notificationsRemoved;
+  }
+
+  /** @returns {Promise<{ channel: string, total: number, byType: Record<NotificationType, number> }>} */
+  async getChannelStats(name) {
+    return (await this._request('GET', `/channels/${enc(name)}/stats`, undefined, { auth: true })).data;
+  }
+
+  // ─── Transport ─────────────────────────────────────────────────────────────
+
+  async _request(method, path, body, { auth = false, idempotencyKey } = {}) {
+    const headers = { Accept: 'application/json', ...this._headers };
+    if (auth) {
+      if (!this._apiKey) throw new NotificationAPIError('UNAUTHORIZED', 'This method needs an apiKey in the client options');
+      headers.Authorization = `Bearer ${this._apiKey}`;
+    }
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), this._timeoutMs) : null;
     try {
-      response = await fetch(url, {
-        headers: { 'Accept': 'application/json' },
-        signal:  controller.signal,
-      });
-    } catch (err) {
-      if (err.name === 'AbortError') {
-        throw new NotificationAPIError('TIMEOUT', `Request timed out after ${this._timeoutMs}ms`);
+      let response;
+      try {
+        response = await this._fetch(this._baseUrl + path, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: controller?.signal,
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          throw new NotificationAPIError('TIMEOUT', `Request timed out after ${this._timeoutMs} ms`);
+        }
+        throw new NotificationAPIError('NETWORK_ERROR', err?.message ?? String(err));
       }
-      throw new NotificationAPIError('NETWORK_ERROR', err.message);
+
+      let json;
+      try {
+        json = await response.json();
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          throw new NotificationAPIError('TIMEOUT', `Request timed out after ${this._timeoutMs} ms`);
+        }
+        throw new NotificationAPIError('PARSE_ERROR', `Invalid JSON (HTTP ${response.status})`, {
+          status: response.status,
+          retryAfter: retryAfter(response),
+        });
+      }
+
+      if (!json?.success) {
+        const e = json?.error ?? {};
+        throw new NotificationAPIError(e.code ?? 'UNKNOWN', e.message ?? `HTTP ${response.status}`, {
+          status: response.status,
+          details: e.details,
+          retryAfter: retryAfter(response),
+        });
+      }
+      return json;
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
     }
-
-    let json;
-    try {
-      json = await response.json();
-    } catch {
-      throw new NotificationAPIError('PARSE_ERROR', `Invalid JSON (HTTP ${response.status})`);
-    }
-
-    if (!json.success) {
-      const err = json.error ?? {};
-      throw new NotificationAPIError(
-        err.code    ?? 'UNKNOWN',
-        err.message ?? `HTTP ${response.status}`,
-        response.status,
-      );
-    }
-
-    return json;
   }
 }
 
-/**
- * @typedef {object} Notification
- * @property {string} id
- * @property {string} channel
- * @property {string} title
- * @property {string} body        HTML string
- * @property {'info'|'success'|'warning'|'error'} type
- * @property {number} createdAt   Unix ms
- * @property {number} expiresAt   Unix ms
- * @property {Record<string,unknown>} [data]
- */
+// ─── FeedSync ─────────────────────────────────────────────────────────────────
 
 /**
- * @typedef {object} PageMeta
- * @property {number}  count
- * @property {string}  [cursor]
- * @property {boolean} hasMore
+ * Keeps a local, always-consistent copy of one or more channels using /feed.
+ * Persist `exportState()` (e.g. in localStorage) and pass it back as `state` to
+ * resume without downloading everything again.
+ */
+export class FeedSync {
+  /**
+   * @param {NotificationClient} client
+   * @param {string[]} channels  1–50 channel names
+   * @param {FeedSyncOptions} [opts]
+   */
+  constructor(client, channels, { state, limit = 50 } = {}) {
+    if (!Array.isArray(channels) || channels.length === 0) throw new TypeError('channels must be a non-empty array');
+    this.client = client;
+    this.channels = [...new Set(channels)].sort();
+    this.limit = limit;
+    /** @type {Map<string, Notification>} */
+    this._items = new Map();
+    this._cursor = undefined;
+    this._pollAfter = 60;
+    this._missing = [];
+    if (state && sameChannels(state.channels, this.channels)) {
+      this._cursor = state.cursor ?? undefined;
+      for (const n of state.items ?? []) this._items.set(n.id, n);
+    }
+  }
+
+  /** Current cursor (pass to `feed({ since })`). */
+  get cursor() {
+    return this._cursor;
+  }
+
+  /** Active notifications, newest first. */
+  get notifications() {
+    const now = Date.now();
+    return [...this._items.values()].filter((n) => n.expiresAt > now).sort(newestFirst);
+  }
+
+  /** Requested channels that did not exist at the last sync. */
+  get missing() {
+    return this._missing;
+  }
+
+  /** Seconds the server asked us to wait before the next sync. */
+  get pollAfter() {
+    return this._pollAfter;
+  }
+
+  /** Serializable state for persistence. */
+  exportState() {
+    return { version: 1, channels: this.channels, cursor: this._cursor, items: [...this._items.values()] };
+  }
+
+  toJSON() {
+    return this.exportState();
+  }
+
+  /**
+   * Fetches all pending changes (following `hasMore`) and applies them.
+   * @returns {Promise<SyncResult>}
+   */
+  async sync() {
+    const before = new Map(this._items);
+    let page;
+    let rounds = 0;
+    do {
+      page = await this.client.feed(this.channels, { since: this._cursor, limit: this.limit });
+      this._apply(page);
+      rounds++;
+    } while (page.hasMore && rounds < 50);
+
+    const now = Date.now();
+    for (const [id, n] of this._items) if (n.expiresAt <= now) this._items.delete(id);
+    this._pollAfter = page.pollAfter;
+    this._missing = page.missing;
+
+    const added = [];
+    const updated = [];
+    for (const [id, n] of this._items) {
+      const old = before.get(id);
+      if (!old) added.push(n);
+      else if (old.updatedAt !== n.updatedAt) updated.push(n);
+    }
+    const removed = [...before.keys()].filter((id) => !this._items.has(id));
+    return {
+      notifications: this.notifications,
+      added,
+      updated,
+      removed,
+      changed: added.length + updated.length + removed.length > 0,
+      pollAfter: this._pollAfter,
+      missing: this._missing,
+    };
+  }
+
+  _apply(page) {
+    if (page.reset || this._cursor === undefined) this._items.clear();
+    for (const c of page.cleared) {
+      for (const [id, n] of this._items) if (n.channel === c.channel) this._items.delete(id);
+    }
+    for (const d of page.deleted) this._items.delete(d.id);
+    for (const n of page.items) this._items.set(n.id, n);
+    this._cursor = page.cursor;
+  }
+
+  /**
+   * Syncs now and then keeps syncing, waiting `pollAfter` seconds between calls,
+   * honouring Retry-After and backing off on errors. In browsers it pauses while
+   * the page is hidden. Returns a function that stops the loop.
+   *
+   * @param {(result: SyncResult) => void} onChange  Called after the first sync and whenever something changed.
+   * @param {{ onError?: (err: Error) => void, pauseWhenHidden?: boolean, minIntervalSeconds?: number }} [opts]
+   * @returns {() => void}
+   */
+  watch(onChange, { onError, pauseWhenHidden = true, minIntervalSeconds = 0 } = {}) {
+    let stopped = false;
+    let timer = null;
+    let failures = 0;
+    let first = true;
+    const doc = typeof document !== 'undefined' ? document : null;
+    const hidden = () => Boolean(pauseWhenHidden && doc && doc.visibilityState === 'hidden');
+
+    const schedule = (seconds) => {
+      if (stopped) return;
+      timer = setTimeout(tick, Math.max(seconds, minIntervalSeconds) * 1000);
+    };
+
+    const tick = async () => {
+      timer = null;
+      if (stopped) return;
+      if (hidden()) return; // resumed by the visibilitychange listener
+      try {
+        const result = await this.sync();
+        failures = 0;
+        if (first || result.changed) onChange(result);
+        first = false;
+        schedule(result.pollAfter);
+      } catch (err) {
+        failures++;
+        onError?.(err);
+        const wait = err?.retryAfter ?? Math.min(60 * 2 ** (failures - 1), 900);
+        schedule(wait);
+      }
+    };
+
+    const onVisible = () => {
+      if (!stopped && doc.visibilityState === 'visible' && timer === null) tick();
+    };
+    if (doc && pauseWhenHidden) doc.addEventListener('visibilitychange', onVisible);
+
+    tick();
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      if (doc && pauseWhenHidden) doc.removeEventListener('visibilitychange', onVisible);
+    };
+  }
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function enc(value) {
+  return encodeURIComponent(String(value));
+}
+
+function newestFirst(a, b) {
+  return (b.createdAt ?? 0) - (a.createdAt ?? 0);
+}
+
+function sameChannels(a, b) {
+  if (!Array.isArray(a) || a.length !== b.length) return false;
+  const sorted = [...a].sort();
+  return sorted.every((c, i) => c === b[i]);
+}
+
+function retryAfter(response) {
+  const value = response.headers?.get?.('retry-after');
+  const n = value ? Number(value) : NaN;
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * @typedef {'info'|'success'|'warning'|'error'} NotificationType
+ * @typedef {{ id: string, channel: string, title: string, body: string, bodyText: string, type: NotificationType,
+ *   url?: string, data?: Record<string, unknown>, createdAt: number, updatedAt: number, expiresAt: number }} Notification
+ * @typedef {{ name: string, createdAt: number, totalSent: number, lastActivityAt: number|null,
+ *   stats: { total: number, byType: Record<NotificationType, number> } }} Channel
+ * @typedef {{ items: Notification[], deleted: {channel: string, id: string, reason: string}[],
+ *   cleared: {channel: string, reason: string}[], cursor: string, hasMore: boolean, reset: boolean,
+ *   missing: string[], pollAfter: number }} FeedResult
+ * @typedef {{ notifications: Notification[], added: Notification[], updated: Notification[], removed: string[],
+ *   changed: boolean, pollAfter: number, missing: string[] }} SyncResult
+ * @typedef {{ state?: { channels: string[], cursor?: string, items: Notification[] }, limit?: number }} FeedSyncOptions
+ * @typedef {{ title: string, body: string, format?: 'html'|'text', type?: NotificationType, url?: string,
+ *   data?: Record<string, unknown>, ttl?: number }} ContentInput
+ * @typedef {ContentInput & { channel: string }} NotifyInput
+ * @typedef {ContentInput & ({ channels: string[] } | { all: true })} BroadcastInput
  */

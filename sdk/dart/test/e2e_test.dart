@@ -1,0 +1,125 @@
+// End-to-end tests against a running Worker (NM_BASE_URL, NM_API_KEY); see sdk/e2e/run.sh.
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:cf_notifications/cf_notifications.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:test/test.dart';
+
+final base = Platform.environment['NM_BASE_URL'];
+final key = Platform.environment['NM_API_KEY'];
+final _rnd = Random();
+String uniq() =>
+    'dart-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}${_rnd.nextInt(1 << 20).toRadixString(36)}';
+
+void main() {
+  test('timeouts become TIMEOUT errors', () async {
+    final slow = MockClient((_) => Future.delayed(const Duration(seconds: 2), () => http.Response('{}', 200)));
+    final client = NotificationClient('https://x.invalid', timeout: const Duration(milliseconds: 50), httpClient: slow);
+    await expectLater(
+        client.health(), throwsA(isA<NotificationApiException>().having((e) => e.code, 'code', 'TIMEOUT')));
+  });
+
+  test('writes need an apiKey', () async {
+    final client = NotificationClient('https://x.invalid');
+    await expectLater(client.notify(channel: 'a', title: 't', body: 'b'),
+        throwsA(isA<NotificationApiException>().having((e) => e.code, 'code', 'UNAUTHORIZED')));
+  });
+
+  test('patch sends nulls for removeUrl/removeData', () async {
+    late Map body;
+    final mock = MockClient((req) async {
+      body = jsonDecode(req.body) as Map;
+      return http.Response(
+          '{"success":true,"data":{"id":"1","channel":"c","title":"T","body":"b","type":"info","createdAt":1,"expiresAt":2}}',
+          200);
+    });
+    await NotificationClient('https://x.invalid', apiKey: 'k', httpClient: mock)
+        .updateNotification('c', '1', title: 'T', removeUrl: true, removeData: true);
+    expect(body, {'title': 'T', 'url': null, 'data': null});
+  });
+
+  group('end to end', () {
+    late NotificationClient admin;
+    late NotificationClient reader;
+    setUp(() {
+      admin = NotificationClient(base!, apiKey: key);
+      reader = NotificationClient(base!);
+    });
+
+    test('publish, sync, edit, delete and resume', () async {
+      final a = uniq(), b = uniq();
+      final sync = reader.sync([a, b]);
+      var r = await sync.sync();
+      expect(r.notifications, isEmpty);
+      expect(r.missing.toSet(), {a, b});
+
+      final n1 = await admin.notify(
+          channel: a, title: 'One', body: 'first\nsecond', format: 'text', data: {'n': 1}, idempotencyKey: 'k-$a');
+      final again = await admin.notify(
+          channel: a, title: 'One', body: 'first\nsecond', format: 'text', data: {'n': 1}, idempotencyKey: 'k-$a');
+      expect(again.id, n1.id);
+      expect(n1.bodyText, 'first\nsecond');
+
+      final sent = await admin.broadcast(
+          channels: [a, b], title: 'دو', body: '<b>bold</b><script>x()</script>', type: NotificationType.warning);
+      expect(sent.sent, 2);
+
+      r = await sync.sync();
+      expect(r.added, hasLength(3));
+      expect(r.pollAfter, 5);
+      expect(r.notifications.any((n) => n.body.contains('script')), isFalse);
+      expect(r.notifications.first.type, NotificationType.warning);
+
+      await admin.updateNotification(a, n1.id, title: 'One!', removeData: true);
+      r = await sync.sync();
+      expect(r.updated.map((n) => n.title), ['One!']);
+      expect(r.updated.single.data, isEmpty);
+
+      await admin.deleteNotification(a, n1.id);
+      r = await sync.sync();
+      expect(r.removed, [n1.id]);
+
+      expect(await admin.clearChannel(b), 1);
+      r = await sync.sync();
+      expect(r.removed, hasLength(1));
+      expect(r.notifications, hasLength(1));
+
+      final state = jsonDecode(jsonEncode(sync.toJson())) as Map<String, dynamic>;
+      final resumed = FeedSync(reader, [b, a], state: state);
+      expect(resumed.notifications, hasLength(1));
+      expect((await resumed.sync()).changed, isFalse);
+
+      final page = await reader.getNotifications(a, limit: 10);
+      expect(page.notifications, hasLength(1));
+      expect(await reader.iterateNotifications(a).length, 1);
+      expect((await reader.getNotification(a, page.notifications.single.id)).id, page.notifications.single.id);
+
+      expect((await admin.channelStats(a))['total'], 1);
+      expect((await admin.listChannels()).any((c) => c.name == a), isTrue);
+      expect(await admin.deleteChannel(a), 1);
+      expect((await sync.sync()).notifications, isEmpty);
+    });
+
+    test('API errors carry code, status and details', () async {
+      await expectLater(
+          admin.notify(channel: 'BAD NAME', title: 't', body: 'b'),
+          throwsA(isA<NotificationApiException>()
+              .having((e) => e.code, 'code', 'INVALID_CHANNEL')
+              .having((e) => e.status, 'status', 400)));
+      await expectLater(admin.notify(channel: 'ok', title: '', body: 'b'),
+          throwsA(isA<NotificationApiException>().having((e) => e.details.first['path'], 'path', 'title')));
+      await expectLater(NotificationClient(base!, apiKey: 'wrong-wrong-wrong').listChannels(),
+          throwsA(isA<NotificationApiException>().having((e) => e.status, 'status', 401)));
+    });
+
+    test('watch() emits and stops on cancel', () async {
+      final ch = uniq();
+      await admin.notify(channel: ch, title: 'Watched', body: 'x', format: 'text');
+      final first = await reader.sync([ch]).watch().first;
+      expect(first.notifications.single.title, 'Watched');
+    });
+  }, skip: base == null ? 'NM_BASE_URL not set' : false);
+}

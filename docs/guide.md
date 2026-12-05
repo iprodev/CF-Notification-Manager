@@ -385,7 +385,41 @@ If you are an automated agent using this API:
 
 ## Client SDKs
 
-The repository includes read-only clients in [`sdk/`](https://github.com/iprodev/CF-Notification-Manager/tree/main/sdk) for JavaScript, Python, Go, PHP and WordPress (admin notices). They use `GET /notifications/:channel` and keep working with this version. Support for `/feed` is planned for the next release; until then, poll them no more often than every few minutes.
+Official clients live in [`sdk/`](https://github.com/iprodev/CF-Notification-Manager/tree/main/sdk). Each one covers the whole API and includes **FeedSync**, which implements the sync loop described in [Efficient use](#efficient-use). FeedSync makes one `/feed` request for all channels, keeps a local copy, waits `pollAfter`, honours `Retry-After`, backs off on errors and stores its state as plain JSON.
+
+| Language | Install | Notes |
+|----------|---------|-------|
+| JavaScript / TypeScript | copy `NotificationClient.js`, or import from `https://cdn.jsdelivr.net/gh/iprodev/CF-Notification-Manager@main/sdk/javascript/NotificationClient.js` | Browsers, Node.js 18+, Deno, Bun, Workers. `watch()` pauses in hidden tabs. |
+| Dart / Flutter | `git:` dependency with `path: sdk/dart` | Pause the `watch()` stream subscription when the app goes to the background. |
+| Kotlin | copy the sources, or `gradle publishToMavenLocal` | Android and JVM. Collect `watch()` inside `repeatOnLifecycle`. |
+| Python | `pip install "git+https://github.com/iprodev/CF-Notification-Manager#subdirectory=sdk/python"` | Standard library only; Python 3.9+. |
+| Go | `go get github.com/iprodev/cf-notification-manager/sdk/go@main` | Standard library only; `Watch(ctx, …)`. |
+| Rust | `cf-notifications = { git = "https://github.com/iprodev/CF-Notification-Manager" }` | async, reqwest with rustls. |
+| PHP | copy `NotificationClient.php` | PHP 8.1+. Run `sync()` from cron and store the state yourself. |
+| WordPress | copy into your plugin | Admin notices. One request for all channels, at most every 10 minutes, with backoff during outages. |
+
+Example in JavaScript:
+
+```js
+import { NotificationClient } from './NotificationClient.js';
+
+const client = new NotificationClient('{BASE_URL}');
+const sync = client.sync(['my-shop', 'server-alerts'], { state: JSON.parse(localStorage.getItem('nm') || 'null') });
+sync.watch((result) => {
+  localStorage.setItem('nm', JSON.stringify(sync));
+  render(result.notifications);
+});
+```
+
+Example in Flutter:
+
+```dart
+final sync = NotificationClient('{BASE_URL}').sync(['my-shop']);
+final sub = sync.watch().listen((r) => setState(() => items = r.notifications));
+// AppLifecycleState.paused → sub.pause();  resumed → sub.resume();
+```
+
+Publishing uses the same client with an API key, on a server only: `notify`, `broadcast`, `updateNotification`, `deleteNotification`, `clearChannel` and the channel methods. Each SDK's README has the details.
 
 ## Deploying your own copy
 

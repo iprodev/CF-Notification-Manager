@@ -23,4 +23,5 @@ Base URL: the origin you fetched this file from (written as {BASE_URL} below). A
 ## Optional
 
 - [Admin panel](/admin/): web UI for the owner.
+- [Client SDKs](https://github.com/iprodev/CF-Notification-Manager/tree/main/sdk): JavaScript/TypeScript, Dart/Flutter, Kotlin, Python, Go, Rust, PHP and WordPress. Each has a FeedSync helper that implements the sync rules above.
 - [Source code](https://github.com/iprodev/CF-Notification-Manager)

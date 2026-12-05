@@ -10,6 +10,7 @@ Runs entirely on a free Cloudflare account, without a domain.
 - **Admin panel** at `/admin/`, with expiring sessions, a login lockout, a strict CSP and no CDN dependencies.
 - **Docs for people and agents**: `/docs/`, `/openapi.json`, `/llms.txt` and `/llms-full.txt`. All are static files, so they cost no requests.
 - **Idempotent publishing** with an `Idempotency-Key` header, so retries never create duplicates.
+- **SDKs for eight platforms**: JavaScript/TypeScript, Dart/Flutter, Kotlin, Python, Go, Rust, PHP and WordPress. Each has a sync helper that follows the efficient-polling rules for you, and all of them are tested end to end in CI.
 
 📖 **Full documentation:** [`docs/guide.md`](docs/guide.md). Your deployment also serves it at `https://<your-worker>.workers.dev/docs/`.
 
@@ -66,6 +67,7 @@ npm run build                    # admin CSS, vendor files, docs
 npm run dev                      # http://localhost:8787
 npm test                         # Vitest inside the Workers runtime
 npm run check                    # build + typecheck + tests
+sdk/e2e/run.sh                   # every SDK against a local Worker
 ```
 
 | Path | Contents |
@@ -78,7 +80,7 @@ npm run check                    # build + typecheck + tests
 | `docs/` | `guide.md`, `openapi.mjs` and `llms.txt`, the sources of the online docs |
 | `scripts/` | Build steps for docs and vendor files |
 | `test/` | Test suite |
-| `sdk/` | Read-only client SDKs (JavaScript, Python, Go, PHP, WordPress) |
+| `sdk/` | Client SDKs: JavaScript/TypeScript, Dart/Flutter, Kotlin, Python, Go, Rust, PHP, WordPress (see [`sdk/README.md`](sdk/README.md)) |
 
 ## Upgrading from version 1
 

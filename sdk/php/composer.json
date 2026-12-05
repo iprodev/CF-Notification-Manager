@@ -1,0 +1,15 @@
+{
+    "name": "iprodev/cf-notification-client",
+    "description": "Client for the Notification Manager API on Cloudflare Workers: incremental sync and publishing.",
+    "type": "library",
+    "license": "MIT",
+    "version": "2.0.0",
+    "require": {
+        "php": ">=8.1",
+        "ext-curl": "*",
+        "ext-json": "*"
+    },
+    "autoload": {
+        "classmap": ["NotificationClient.php"]
+    }
+}
