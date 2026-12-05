@@ -7,12 +7,13 @@ import 'errors.dart';
 import 'feed_sync.dart';
 import 'models.dart';
 
-const String sdkVersion = '2.0.0';
+const String sdkVersion = '2.1.0';
 
 /// Client for one deployment of the Notification Manager API.
 ///
-/// Reading is public. Writing needs [apiKey] — never ship an API key inside a
-/// mobile app; publish from your server instead.
+/// Public channels can be read without a key. Private channels need an [apiKey]
+/// with the `read` scope; writing needs `publish` or `manage` (or the master key).
+/// Ship only read-only keys inside apps and publish from your server.
 class NotificationClient {
   NotificationClient(
     String baseUrl, {
@@ -24,6 +25,9 @@ class NotificationClient {
         _ownsClient = httpClient == null;
 
   final String baseUrl;
+
+  /// The master API key or a scoped key (`nmk_…`). Sent with every request:
+  /// reads need it only for private channels, writes always.
   final String? apiKey;
   final Duration timeout;
   final http.Client _http;
@@ -34,7 +38,7 @@ class NotificationClient {
     if (_ownsClient) _http.close();
   }
 
-  // ─── Reading (public) ──────────────────────────────────────────────────────
+  // ─── Reading (public channels need no key) ─────────────────────────────────
 
   /// Snapshot (no [since]) or the changes after [since], for up to 50 channels.
   Future<FeedResult> feed(List<String> channels, {String? since, int? limit}) async {
@@ -211,8 +215,18 @@ class NotificationClient {
     return (res['data'] as List).map((c) => ChannelInfo.fromJson((c as Map).cast<String, dynamic>())).toList();
   }
 
-  Future<ChannelInfo> createChannel(String name) async {
-    final res = await _request('POST', '/channels', body: {'name': name}, auth: true);
+  /// Idempotent: an existing channel is returned unchanged. Without [visibility]
+  /// the server default is used.
+  Future<ChannelInfo> createChannel(String name, {ChannelVisibility? visibility}) async {
+    final res = await _request('POST', '/channels',
+        body: {'name': name, if (visibility != null) 'visibility': visibility.name}, auth: true);
+    return ChannelInfo.fromJson((res['data'] as Map).cast<String, dynamic>());
+  }
+
+  /// Makes a channel public or private. Readers that lose access drop its notifications.
+  Future<ChannelInfo> setChannelVisibility(String name, ChannelVisibility visibility) async {
+    final res = await _request('PATCH', '/channels/${Uri.encodeComponent(name)}',
+        body: {'visibility': visibility.name}, auth: true);
     return ChannelInfo.fromJson((res['data'] as Map).cast<String, dynamic>());
   }
 
@@ -227,6 +241,43 @@ class NotificationClient {
       ((await _request('GET', '/channels/${Uri.encodeComponent(name)}/stats', auth: true))['data'] as Map)
           .cast<String, dynamic>();
 
+  /// Describes the key in use: `{via, admin, scopes?, channels?, expiresAt}`.
+  Future<Map<String, dynamic>> session() async =>
+      ((await _request('GET', '/auth/session', auth: true))['data'] as Map).cast<String, dynamic>();
+
+  // ─── API keys (master API key only) ────────────────────────────────────────
+
+  /// Creates a scoped key. [channels] holds exact names, prefixes ending in `*`
+  /// (e.g. `user-*`), or `*` for every channel.
+  Future<CreatedKey> createKey({
+    required String name,
+    required List<KeyScope> scopes,
+    required List<String> channels,
+    int? expiresInDays,
+  }) async {
+    final res = await _request('POST', '/keys',
+        body: {
+          'name': name,
+          'scopes': scopes.map((s) => s.name).toList(),
+          'channels': channels,
+          if (expiresInDays != null) 'expiresInDays': expiresInDays,
+        },
+        auth: true);
+    final data = (res['data'] as Map).cast<String, dynamic>();
+    return CreatedKey(ApiKeyInfo.fromJson((data['key'] as Map).cast<String, dynamic>()), data['token'] as String);
+  }
+
+  Future<List<ApiKeyInfo>> listKeys() async {
+    final res = await _request('GET', '/keys', auth: true);
+    return (res['data'] as List).map((k) => ApiKeyInfo.fromJson((k as Map).cast<String, dynamic>())).toList();
+  }
+
+  /// Revokes a key at once.
+  Future<ApiKeyInfo> revokeKey(String id) async {
+    final res = await _request('DELETE', '/keys/${Uri.encodeComponent(id)}', auth: true);
+    return ApiKeyInfo.fromJson((res['data'] as Map).cast<String, dynamic>());
+  }
+
   // ─── Transport ─────────────────────────────────────────────────────────────
 
   Future<Map<String, dynamic>> _request(
@@ -239,12 +290,11 @@ class NotificationClient {
   }) async {
     final uri = Uri.parse('$baseUrl$path').replace(queryParameters: (query == null || query.isEmpty) ? null : query);
     final request = http.Request(method, uri)..headers['Accept'] = 'application/json';
-    if (auth) {
-      if (apiKey == null || apiKey!.isEmpty) {
-        throw NotificationApiException('UNAUTHORIZED', 'This method needs apiKey');
-      }
-      request.headers['Authorization'] = 'Bearer $apiKey';
+    final key = apiKey;
+    if (auth && (key == null || key.isEmpty)) {
+      throw NotificationApiException('UNAUTHORIZED', 'This method needs apiKey');
     }
+    if (key != null && key.isNotEmpty) request.headers['Authorization'] = 'Bearer $key';
     if (body != null) {
       request.headers['Content-Type'] = 'application/json';
       request.body = jsonEncode(body);

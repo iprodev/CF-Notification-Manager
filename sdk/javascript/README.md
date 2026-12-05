@@ -40,6 +40,29 @@ await admin.updateNotification('my-shop', id, { title: 'Order shipped', url: nul
 
 Other methods: `feed`, `getNotifications`, `getNotification`, `iterateNotifications`, `getNotificationsFromChannels`, `deleteNotification`, `clearChannel`, `listChannels`, `createChannel`, `deleteChannel`, `getChannelStats` and `health`.
 
+## Private channels and keys
+
+Public channels need no key. For private channels, give the client a key with only the `read` scope; it is sent with every request and, for `live()`, as `?token=` because browsers cannot set WebSocket headers:
+
+```js
+const client = new NotificationClient(url, { apiKey: 'nmk_…' }); // read-only key
+const sync = client.sync(['team-alerts']);
+sync.live(render, { onError: (e) => e.code === 'UNAUTHORIZED' && askForNewKey() });
+```
+
+With the master key (server side):
+
+```js
+const { key, token } = await admin.createKey({ name: 'Android app', scopes: ['read'], channels: ['team-*'], expiresInDays: 365 });
+await admin.createChannel('team-alerts', { visibility: 'private' });
+await admin.setChannelVisibility('team-alerts', 'public');
+await admin.listKeys();
+await admin.revokeKey(key.id);
+await client.session(); // { via: 'key', scopes: ['read'], channels: ['team-*'], … }
+```
+
+A request outside the key's scopes or channels throws `FORBIDDEN` (403).
+
 ## Errors
 
 All methods throw `NotificationAPIError`, which has `code`, `status`, `details` and `retryAfter`.

@@ -152,3 +152,57 @@ test('live() receives changes in real time', { skip: !BASE || typeof WebSocket !
     stop();
   }
 });
+
+test('private channels and scoped keys', { skip: !BASE }, async () => {
+  const admin = new NotificationClient(BASE, { apiKey: KEY });
+  const prefix = uniq('jsp');
+  const ch = `${prefix}-a`;
+  assert.equal((await admin.createChannel(ch, { visibility: 'private' })).visibility, 'private');
+  await admin.notify({ channel: ch, title: 'Secret', body: 'x', format: 'text' });
+
+  // Without a key the channel looks missing.
+  const anon = new NotificationClient(BASE).sync([ch]);
+  let r = await anon.sync();
+  assert.equal(r.notifications.length, 0);
+  assert.deepEqual(r.missing, [ch]);
+
+  // A read-only key for every channel starting with the prefix.
+  const { key, token } = await admin.createKey({ name: 'js e2e', scopes: ['read'], channels: [`${prefix}-*`] });
+  assert.match(token, /^nmk_/);
+  const reader = new NotificationClient(BASE, { apiKey: token });
+  assert.deepEqual((await reader.session()).scopes, ['read']);
+  const sync = reader.sync([ch]);
+  r = await sync.sync();
+  assert.deepEqual(r.notifications.map((n) => n.title), ['Secret']);
+  assert.equal((await reader.getNotifications(ch)).data.length, 1);
+  await assert.rejects(reader.notify({ channel: ch, title: 't', body: 'b' }), (e) => {
+    return e.code === 'FORBIDDEN' && e.status === 403;
+  });
+
+  if (typeof WebSocket === 'function') {
+    const liveSync = reader.sync([ch]);
+    const first = await new Promise((resolve, reject) => {
+      const stop = liveSync.live(
+        (res) => {
+          stop();
+          resolve(res);
+        },
+        { onError: reject },
+      );
+    });
+    assert.deepEqual(first.notifications.map((n) => n.title), ['Secret']);
+  }
+
+  // Public, then private again: readers without a key gain and lose the items.
+  await admin.setChannelVisibility(ch, 'public');
+  r = await anon.sync();
+  assert.equal(r.notifications.length, 1);
+  await admin.setChannelVisibility(ch, 'private');
+  r = await anon.sync();
+  assert.equal(r.notifications.length, 0);
+  assert.equal(r.removed.length, 1);
+
+  assert.ok((await admin.listKeys()).some((k) => k.id === key.id));
+  assert.ok((await admin.revokeKey(key.id)).revokedAt);
+  await assert.rejects(sync.sync(), (e) => e.code === 'UNAUTHORIZED' && e.status === 401);
+});

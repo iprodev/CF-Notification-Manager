@@ -18,8 +18,12 @@ export interface Notification {
   expiresAt: number;
 }
 
+export type Visibility = 'public' | 'private';
+export type Scope = 'read' | 'publish' | 'manage';
+
 export interface Channel {
   name: string;
+  visibility: Visibility;
   createdAt: number;
   totalSent: number;
   lastActivityAt: number | null;
@@ -29,7 +33,7 @@ export interface Channel {
 export interface FeedResult {
   items: Notification[];
   deleted: { channel: string; id: string; reason: 'deleted' | 'expired' | 'evicted' }[];
-  cleared: { channel: string; reason: 'cleared' | 'channel_deleted' }[];
+  cleared: { channel: string; reason: 'cleared' | 'channel_deleted' | 'access_revoked' }[];
   cursor: string;
   hasMore: boolean;
   reset: boolean;
@@ -86,7 +90,42 @@ export interface NotificationPatch {
   data?: Record<string, unknown> | null;
 }
 
+export interface ApiKey {
+  id: string;
+  name: string;
+  /** Last 4 characters of the token. */
+  hint: string;
+  scopes: Scope[];
+  /** Channel names, prefixes ending in "*", or "*". */
+  channels: string[];
+  createdAt: number;
+  expiresAt: number | null;
+  lastUsedAt: number | null;
+  revokedAt: number | null;
+}
+
+export interface CreateKeyInput {
+  name: string;
+  scopes: Scope[];
+  channels: string[];
+  expiresInDays?: number;
+}
+
+export interface SessionInfo {
+  via: 'api_key' | 'session' | 'key';
+  admin: boolean;
+  keyId?: string;
+  name?: string;
+  scopes?: Scope[];
+  channels?: string[];
+  expiresAt: number | null;
+}
+
 export interface ClientOptions {
+  /**
+   * The master API key or a scoped key (nmk_…). Sent with every request: reads need it only
+   * for private channels. Ship only read-only keys in apps.
+   */
   apiKey?: string;
   timeoutMs?: number;
   fetch?: typeof fetch;
@@ -130,6 +169,8 @@ export declare class NotificationClient {
     options?: { type?: NotificationType; limit?: number },
   ): Promise<{ notifications: Notification[]; errors: string[]; missing: string[] }>;
   health(): Promise<{ status: string; version: string }>;
+  /** Scopes and channel patterns of the key in use. */
+  session(): Promise<SessionInfo>;
 
   notify(input: NotifyInput, options?: WriteOptions): Promise<Notification>;
   broadcast(
@@ -140,9 +181,17 @@ export declare class NotificationClient {
   deleteNotification(channel: string, id: string): Promise<void>;
   clearChannel(channel: string): Promise<number>;
   listChannels(): Promise<Channel[]>;
-  createChannel(name: string): Promise<Channel>;
+  createChannel(name: string, options?: { visibility?: Visibility }): Promise<Channel>;
+  setChannelVisibility(name: string, visibility: Visibility): Promise<Channel>;
   deleteChannel(name: string): Promise<number>;
-  getChannelStats(name: string): Promise<{ channel: string; total: number; byType: Record<NotificationType, number> }>;
+  getChannelStats(
+    name: string,
+  ): Promise<{ channel: string; visibility: Visibility; total: number; byType: Record<NotificationType, number> }>;
+
+  /** Master API key only. The token is returned once. */
+  createKey(input: CreateKeyInput): Promise<{ key: ApiKey; token: string }>;
+  listKeys(): Promise<ApiKey[]>;
+  revokeKey(id: string): Promise<ApiKey>;
 }
 
 export declare class FeedSync {

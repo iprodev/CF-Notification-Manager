@@ -203,3 +203,65 @@ func TestWatchStops(t *testing.T) {
 		t.Fatalf("watch: %v %+v", err, got)
 	}
 }
+
+func TestEndToEndPrivateChannels(t *testing.T) {
+	admin, anonClient := e2e(t)
+	ctx := context.Background()
+	prefix := uniq() + "p"
+	ch := prefix + "-a"
+	created, err := admin.CreateChannel(ctx, ch, Private)
+	if err != nil || created.Visibility != Private {
+		t.Fatalf("create private: %+v %v", created, err)
+	}
+	if _, err := admin.Notify(ctx, NotifyInput{Channel: ch, Title: "Secret", Body: "x", Format: "text"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	anon := anonClient.NewFeedSync([]string{ch}, nil)
+	r, err := anon.Sync(ctx)
+	if err != nil || len(r.Notifications) != 0 || len(r.Missing) != 1 {
+		t.Fatalf("anonymous sync should see nothing: %+v %v", r, err)
+	}
+
+	key, err := admin.CreateKey(ctx, CreateKeyInput{Name: "go e2e", Scopes: []Scope{ScopeRead}, Channels: []string{prefix + "-*"}})
+	if err != nil || !strings.HasPrefix(key.Token, "nmk_") {
+		t.Fatalf("create key: %+v %v", key, err)
+	}
+	reader := New(os.Getenv("NM_BASE_URL"), WithAPIKey(key.Token))
+	if info, err := reader.Session(ctx); err != nil || len(info.Scopes) != 1 || info.Scopes[0] != ScopeRead {
+		t.Fatalf("session: %+v %v", info, err)
+	}
+	sync := reader.NewFeedSync([]string{ch}, nil)
+	if r, err := sync.Sync(ctx); err != nil || len(r.Notifications) != 1 || r.Notifications[0].Title != "Secret" {
+		t.Fatalf("key sync: %+v %v", r, err)
+	}
+	_, err = reader.Notify(ctx, NotifyInput{Channel: ch, Title: "t", Body: "b"}, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != "FORBIDDEN" || apiErr.HTTPStatus != 403 {
+		t.Fatalf("want FORBIDDEN, got %v", err)
+	}
+
+	if _, err := admin.SetChannelVisibility(ctx, ch, Public); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := anon.Sync(ctx); err != nil || len(r.Notifications) != 1 {
+		t.Fatalf("public again: %+v %v", r, err)
+	}
+	if _, err := admin.SetChannelVisibility(ctx, ch, Private); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := anon.Sync(ctx); err != nil || len(r.Notifications) != 0 || len(r.Removed) != 1 {
+		t.Fatalf("private again: %+v %v", r, err)
+	}
+
+	keys, err := admin.ListKeys(ctx)
+	if err != nil || len(keys) == 0 {
+		t.Fatalf("list keys: %v", err)
+	}
+	if revoked, err := admin.RevokeKey(ctx, key.Key.ID); err != nil || revoked.RevokedAt == nil {
+		t.Fatalf("revoke: %+v %v", revoked, err)
+	}
+	if _, err := sync.Sync(ctx); !errors.As(err, &apiErr) || apiErr.HTTPStatus != 401 {
+		t.Fatalf("want 401 after revoke, got %v", err)
+	}
+}

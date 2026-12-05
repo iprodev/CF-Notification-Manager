@@ -16,7 +16,7 @@ dependencies {
 }
 ```
 
-Or run `gradle publishToMavenLocal` in this folder and depend on `io.github.iprodev:cf-notifications:2.0.0` from `mavenLocal()`.
+Or run `gradle publishToMavenLocal` in this folder and depend on `io.github.iprodev:cf-notifications:2.1.0` from `mavenLocal()`.
 
 ## Android: live list that stops in the background
 
@@ -47,3 +47,23 @@ admin.updateNotification("my-shop", id, NotificationPatch(title = "Order shipped
 ```
 
 Errors throw `NotificationApiException`, which has `code`, `status`, `details` and `retryAfter`. Tests: `gradle test` (the end-to-end tests run when `NM_BASE_URL` is set).
+
+## Private channels and keys
+
+Public channels need no key. For private channels pass a key with only the `read` scope; it is sent with every request (as a header on the WebSocket too):
+
+```kotlin
+val reader = NotificationClient(url, apiKey = "nmk_…") // read-only key
+reader.sync(listOf("team-alerts")).live(onError = { e ->
+    if (e is NotificationApiException && e.code == "UNAUTHORIZED") askForNewKey() // the flow completes
+}).collect { show(it.notifications) }
+
+// With the master key (server side):
+val created = admin.createKey("Billing bot", listOf(Scope.PUBLISH), listOf("billing-*"), expiresInDays = 365)
+// created.token is shown only once
+admin.createChannel("team-alerts", Visibility.PRIVATE)
+admin.setChannelVisibility("team-alerts", Visibility.PUBLIC)
+admin.revokeKey(created.key.id)
+```
+
+Outside the key's scopes or channels you get `NotificationApiException` with code `FORBIDDEN` (403).

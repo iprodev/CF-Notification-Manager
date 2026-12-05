@@ -104,9 +104,10 @@ class FeedSync {
 
   void _apply(FeedResult page) {
     if (page.reset || _cursor == null) _items.clear();
-    for (final c in page.cleared) {
-      _items.removeWhere((_, n) => n.channel == c['channel']);
-    }
+    // Cleared channels (any reason, including access_revoked) and channels the key
+    // can no longer read (listed in missing) lose their local notifications.
+    final gone = {...page.cleared.map((c) => c['channel']), ...page.missing};
+    if (gone.isNotEmpty) _items.removeWhere((_, n) => gone.contains(n.channel));
     for (final d in page.deleted) {
       _items.remove(d['id']);
     }
@@ -175,7 +176,9 @@ class FeedSync {
   /// Emits after the first sync and whenever something changed. Reconnects with
   /// exponential backoff and resumes from the last cursor; sends a `ping`
   /// heartbeat. Pausing the subscription closes the socket, resuming reconnects
-  /// and catches up. Connection problems are emitted as stream errors.
+  /// and catches up. Connection problems are emitted as stream errors. When the
+  /// key is revoked or expires, an `UNAUTHORIZED` error is emitted and the stream
+  /// closes.
   Stream<SyncResult> live({Duration heartbeat = const Duration(minutes: 4)}) {
     late StreamController<SyncResult> controller;
     WebSocketChannel? channel;
@@ -185,6 +188,7 @@ class FeedSync {
     Timer? pongTimer;
     var cancelled = false;
     var retry = 0;
+    var failedConnects = 0;
     var first = true;
     var before = Map<String, CfNotification>.of(_items);
 
@@ -207,6 +211,21 @@ class FeedSync {
       retry++;
       reconnectTimer?.cancel();
       reconnectTimer = Timer(delay, connect);
+    }
+
+    void emitIfChanged() {
+      final result = _diff(before);
+      before = Map.of(_items);
+      if (!cancelled && (first || result.changed)) controller.add(result);
+      first = false;
+    }
+
+    void unauthorized(String message) {
+      // The key expired or was revoked: reconnecting with it would fail again.
+      cancelled = true;
+      reconnectTimer?.cancel();
+      controller.addError(NotificationApiException('UNAUTHORIZED', message, status: 401));
+      controller.close();
     }
 
     void onMessage(dynamic raw) {
@@ -234,17 +253,14 @@ class FeedSync {
         cursor: '${meta['cursor'] ?? _cursor ?? ''}',
         hasMore: meta['hasMore'] == true,
         reset: meta['reset'] == true,
-        missing: ((meta['missing'] as List?) ?? const []).cast<String>(),
+        missing: msg['type'] == 'sync' ? ((meta['missing'] as List?) ?? const []).cast<String>() : const [],
         pollAfter: _pollAfter,
       ));
       if (msg['type'] == 'sync') {
         _missing = ((meta['missing'] as List?) ?? const []).cast<String>();
         if (meta['hasMore'] == true) return; // more catch-up pages follow
       }
-      final result = _diff(before);
-      before = Map.of(_items);
-      if (!cancelled && (first || result.changed)) controller.add(result);
-      first = false;
+      emitIfChanged();
     }
 
     connect = () {
@@ -256,13 +272,19 @@ class FeedSync {
         path: '${base.path}/ws',
         queryParameters: {
           'channels': channels.join(','),
-          if (_cursor != null && _cursor!.isNotEmpty) 'since': _cursor!
+          if (_cursor != null && _cursor!.isNotEmpty) 'since': _cursor!,
+          // Browsers cannot set headers on WebSockets, so the key goes in the query string.
+          if (client.apiKey != null && client.apiKey!.isNotEmpty) 'token': client.apiKey!,
         },
       );
       final ch = WebSocketChannel.connect(uri);
       channel = ch;
+      var opened = false;
+      Object? connectError;
       ch.ready.then((_) {
         if (channel != ch) return;
+        opened = true;
+        failedConnects = 0;
         heartbeatTimer = Timer.periodic(heartbeat, (_) {
           ch.sink.add('ping');
           pongTimer = Timer(const Duration(seconds: 15), () => ch.sink.close());
@@ -271,11 +293,35 @@ class FeedSync {
       socketSub = ch.stream.listen(
         onMessage,
         onError: (Object e, StackTrace st) {
-          if (!cancelled) controller.addError(NotificationApiException('NETWORK_ERROR', '$e'), st);
+          if (!opened) {
+            connectError = e; // reported in onDone, after checking the key
+          } else if (!cancelled) {
+            controller.addError(NotificationApiException('NETWORK_ERROR', '$e'), st);
+          }
         },
-        onDone: () {
+        onDone: () async {
           if (channel != ch) return;
+          final code = ch.closeCode;
+          final reason = ch.closeReason;
           closeSocket();
+          if (code == 4001) return unauthorized(reason ?? 'Credentials expired or revoked');
+          if (!opened && !cancelled) {
+            failedConnects++;
+            if (failedConnects == 1) {
+              // One HTTP sync tells a revoked key (401) apart from a network problem,
+              // and keeps the data fresh while the socket is down.
+              try {
+                await sync();
+                emitIfChanged();
+              } on NotificationApiException catch (e, st) {
+                if (e.status == 401) return unauthorized(e.message);
+                if (!cancelled) controller.addError(e, st);
+              }
+            }
+            if (!cancelled) {
+              controller.addError(NotificationApiException('NETWORK_ERROR', '${connectError ?? 'connection failed'}'));
+            }
+          }
           scheduleReconnect();
         },
         cancelOnError: false,

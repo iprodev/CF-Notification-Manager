@@ -40,6 +40,19 @@ const idempotencyHeader = {
   schema: { type: 'string', minLength: 1, maxLength: 128 },
 };
 const authed = [{ bearer: [] }];
+/** Public channels need no token; private ones need a token that can read them. */
+const optionalAuth = [{}, { bearer: [] }];
+/** `x-scope` names the scope a key needs: read, publish, manage, admin (master key or session only) or any. */
+const scoped = (scope) => ({ security: authed, 'x-scope': scope });
+const tokenQuery = {
+  name: 'token',
+  in: 'query',
+  required: false,
+  description:
+    'Alternative to the Authorization header, for clients that cannot set headers (browser WebSockets). ' +
+    'Needed only for private channels.',
+  schema: { type: 'string', maxLength: 512 },
+};
 const contentProps = {
   title: { type: 'string', minLength: 1, maxLength: 255 },
   body: {
@@ -63,18 +76,23 @@ export const spec = {
   openapi: '3.1.0',
   info: {
     title: 'Notification Manager API',
-    version: '2.0.0',
+    version: '2.1.0',
     description:
-      'Self-hosted notification API on Cloudflare Workers. Publish with an API key; read channels publicly. ' +
+      'Self-hosted notification API on Cloudflare Workers. Publish with an API key; read public channels without one. ' +
+      'Private channels and scoped keys (read / publish / manage, limited to channel patterns) control who can do what. ' +
       'Clients should keep in sync with GET /feed and its cursor, waiting meta.pollAfter seconds between calls. ' +
       'Guide: /docs/ — agent summary: /llms.txt',
     license: { name: 'MIT', identifier: 'MIT' },
   },
   servers: [{ url: '/', description: 'The origin serving this document' }],
   tags: [
-    { name: 'Read', description: 'Public endpoints for clients and agents.' },
+    {
+      name: 'Read',
+      description: 'For clients and agents. Public channels need no token; private ones need read access.',
+    },
     { name: 'Publish', description: 'Send notifications (authenticated).' },
     { name: 'Manage', description: 'Edit and delete notifications and channels (authenticated).' },
+    { name: 'Keys', description: 'Scoped API keys (master API key or panel session only).' },
     { name: 'Auth', description: 'Admin panel sessions.' },
     { name: 'Meta' },
   ],
@@ -121,10 +139,13 @@ export const spec = {
             required: false,
             schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
           },
+          tokenQuery,
         ],
+        security: optionalAuth,
         responses: {
           200: ok(ref('FeedData'), ref('FeedMeta')),
           400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
           429: errorRef('RateLimited'),
         },
       },
@@ -140,7 +161,8 @@ export const spec = {
           'as GET /feed), then a `{"type":"changes","data":{items,deleted,cleared},"meta":{cursor}}` message whenever ' +
           'something changes. Apply them exactly like /feed and keep the latest `meta.cursor`; reconnect with `since=<cursor>` ' +
           'after a disconnect (exponential backoff). Heartbeat: send the text `ping` (answer: `pong`) every few minutes, or use ' +
-          'protocol-level ping frames. One connection costs one request no matter how many messages it receives.',
+          'protocol-level ping frames. One connection costs one request no matter how many messages it receives. ' +
+          'Close code 4001 means the token expired or was revoked: get a new one before reconnecting.',
         parameters: [
           {
             name: 'channels',
@@ -156,10 +178,13 @@ export const spec = {
             description: 'Last meta.cursor received (from /feed or this socket).',
             schema: { type: 'string', pattern: '^\\d{1,15}$' },
           },
+          tokenQuery,
         ],
+        security: optionalAuth,
         responses: {
           101: { description: 'Switching Protocols — the WebSocket is open' },
           400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
           426: {
             description: 'Not a WebSocket request',
             content: { 'application/json': { schema: ref('Error') } },
@@ -188,10 +213,14 @@ export const spec = {
             description: 'meta.cursor from the previous page. Keep the same order and type.',
             schema: { type: 'string', maxLength: 512 },
           },
+          tokenQuery,
         ],
+        security: optionalAuth,
+        description: 'A private channel you cannot read answers 404, the same as a missing one.',
         responses: {
           200: ok({ type: 'array', items: ref('Notification') }, ref('ListMeta')),
           400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
           404: errorRef('NotFound'),
           429: errorRef('RateLimited'),
         },
@@ -200,11 +229,12 @@ export const spec = {
         tags: ['Manage'],
         operationId: 'clearChannel',
         summary: 'Delete every notification in a channel (the channel stays)',
-        security: authed,
+        ...scoped('manage'),
         parameters: [channelParam],
         responses: {
           200: ok({ type: 'object', properties: { deleted: { type: 'integer' } } }),
           401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
           404: errorRef('NotFound'),
         },
       },
@@ -214,8 +244,14 @@ export const spec = {
         tags: ['Read'],
         operationId: 'getNotification',
         summary: 'Get one notification',
-        parameters: [channelParam, idParam],
-        responses: { 200: ok(ref('Notification')), 404: errorRef('NotFound'), 429: errorRef('RateLimited') },
+        security: optionalAuth,
+        parameters: [channelParam, idParam, tokenQuery],
+        responses: {
+          200: ok(ref('Notification')),
+          401: errorRef('Unauthorized'),
+          404: errorRef('NotFound'),
+          429: errorRef('RateLimited'),
+        },
       },
       patch: {
         tags: ['Manage'],
@@ -223,13 +259,14 @@ export const spec = {
         summary: 'Edit a notification',
         description:
           'Send at least one field. `url` and `data` accept null to remove them. The expiry does not change.',
-        security: authed,
+        ...scoped('publish'),
         parameters: [channelParam, idParam],
         requestBody: jsonBody(ref('PatchRequest'), { title: 'Order shipped', type: 'success' }),
         responses: {
           200: ok(ref('Notification')),
           400: errorRef('BadRequest'),
           401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
           404: errorRef('NotFound'),
         },
       },
@@ -237,11 +274,12 @@ export const spec = {
         tags: ['Manage'],
         operationId: 'deleteNotification',
         summary: 'Delete a notification',
-        security: authed,
+        ...scoped('publish'),
         parameters: [channelParam, idParam],
         responses: {
           200: ok({ type: 'object', properties: { deleted: { const: true } } }),
           401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
           404: errorRef('NotFound'),
         },
       },
@@ -251,8 +289,9 @@ export const spec = {
         tags: ['Publish'],
         operationId: 'notify',
         summary: 'Send a notification to one channel',
-        description: 'Creates the channel if needed. HTML bodies are sanitized; `bodyText` is generated.',
-        security: authed,
+        description:
+          'Creates the channel if needed (with the DEFAULT_CHANNEL_VISIBILITY). HTML bodies are sanitized; `bodyText` is generated.',
+        ...scoped('publish'),
         parameters: [idempotencyHeader],
         requestBody: jsonBody(ref('NotifyRequest'), {
           channel: 'my-shop',
@@ -267,6 +306,7 @@ export const spec = {
           200: ok(ref('Notification'), undefined, 'Replayed by Idempotency-Key'),
           400: errorRef('BadRequest'),
           401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
           409: errorRef('Conflict'),
           413: errorRef('TooLarge'),
         },
@@ -277,8 +317,9 @@ export const spec = {
         tags: ['Publish'],
         operationId: 'broadcast',
         summary: 'Send the same notification to several channels',
-        description: 'Give either `channels` (1-50, duplicates ignored) or `all: true`.',
-        security: authed,
+        description:
+          'Give either `channels` (1-50, duplicates ignored) or `all: true` (every existing channel the caller may publish to).',
+        ...scoped('publish'),
         parameters: [idempotencyHeader],
         requestBody: jsonBody(ref('BroadcastRequest'), {
           channels: ['shop-a', 'shop-b'],
@@ -290,6 +331,7 @@ export const spec = {
           200: ok(ref('BroadcastResult')),
           400: errorRef('BadRequest'),
           401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
           409: errorRef('Conflict'),
         },
       },
@@ -299,23 +341,39 @@ export const spec = {
         tags: ['Manage'],
         operationId: 'listChannels',
         summary: 'List channels with counts',
-        security: authed,
-        responses: { 200: ok({ type: 'array', items: ref('Channel') }), 401: errorRef('Unauthorized') },
+        description: 'A scoped key sees only the channels its patterns match.',
+        ...scoped('manage'),
+        responses: {
+          200: ok({ type: 'array', items: ref('Channel') }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+        },
       },
       post: {
         tags: ['Manage'],
         operationId: 'createChannel',
         summary: 'Create a channel (idempotent)',
-        security: authed,
+        description:
+          'An existing channel is returned unchanged; use PATCH /channels/{channel} to change its visibility.',
+        ...scoped('manage'),
         requestBody: jsonBody(
-          { type: 'object', required: ['name'], additionalProperties: false, properties: { name: ref('ChannelName') } },
-          { name: 'my-shop' },
+          {
+            type: 'object',
+            required: ['name'],
+            additionalProperties: false,
+            properties: {
+              name: ref('ChannelName'),
+              visibility: { ...ref('Visibility'), description: 'Defaults to DEFAULT_CHANNEL_VISIBILITY.' },
+            },
+          },
+          { name: 'my-shop', visibility: 'private' },
         ),
         responses: {
           201: ok(ref('Channel'), { type: 'object', properties: { created: { const: true } } }, 'Created'),
           200: ok(ref('Channel'), { type: 'object', properties: { created: { const: false } } }, 'Already existed'),
           400: errorRef('BadRequest'),
           401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
         },
       },
     },
@@ -324,23 +382,53 @@ export const spec = {
         tags: ['Manage'],
         operationId: 'channelStats',
         summary: 'Active notification counts for one channel',
-        security: authed,
+        ...scoped('manage'),
         parameters: [channelParam],
         responses: {
           200: ok({
-            allOf: [{ type: 'object', properties: { channel: { type: 'string' } } }, ref('ChannelStats')],
+            allOf: [
+              { type: 'object', properties: { channel: { type: 'string' }, visibility: ref('Visibility') } },
+              ref('ChannelStats'),
+            ],
           }),
           401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
           404: errorRef('NotFound'),
         },
       },
     },
     '/channels/{channel}': {
+      patch: {
+        tags: ['Manage'],
+        operationId: 'setChannelVisibility',
+        summary: 'Make a channel public or private',
+        description:
+          'Making a channel private immediately stops it reaching readers without access: open WebSockets get a ' +
+          '`cleared` entry with reason `access_revoked`, and /feed lists it in `meta.missing`.',
+        ...scoped('manage'),
+        parameters: [channelParam],
+        requestBody: jsonBody(
+          {
+            type: 'object',
+            required: ['visibility'],
+            additionalProperties: false,
+            properties: { visibility: ref('Visibility') },
+          },
+          { visibility: 'private' },
+        ),
+        responses: {
+          200: ok(ref('Channel')),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
       delete: {
         tags: ['Manage'],
         operationId: 'deleteChannel',
         summary: 'Delete a channel and all of its notifications',
-        security: authed,
+        ...scoped('manage'),
         parameters: [channelParam],
         responses: {
           200: ok({
@@ -348,6 +436,65 @@ export const spec = {
             properties: { deleted: { const: true }, notificationsRemoved: { type: 'integer' } },
           }),
           401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
+    },
+    '/keys': {
+      get: {
+        tags: ['Keys'],
+        operationId: 'listKeys',
+        summary: 'List scoped API keys (tokens are never returned again)',
+        ...scoped('admin'),
+        responses: {
+          200: ok({ type: 'array', items: ref('ApiKey') }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+        },
+      },
+      post: {
+        tags: ['Keys'],
+        operationId: 'createKey',
+        summary: 'Create a scoped API key',
+        description:
+          'Returns the token (starts with `nmk_`) once; only its hash is stored. Give apps a key with only the `read` ' +
+          'scope and keep publish/manage keys on servers.',
+        ...scoped('admin'),
+        requestBody: jsonBody(ref('CreateKeyRequest'), {
+          name: 'Android app',
+          scopes: ['read'],
+          channels: ['user-*'],
+          expiresInDays: 365,
+        }),
+        responses: {
+          201: ok(
+            {
+              type: 'object',
+              properties: { key: ref('ApiKey'), token: { type: 'string', description: 'Shown only once.' } },
+            },
+            undefined,
+            'Created',
+          ),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+        },
+      },
+    },
+    '/keys/{id}': {
+      delete: {
+        tags: ['Keys'],
+        operationId: 'revokeKey',
+        summary: 'Revoke a key',
+        description:
+          'Reads and open WebSockets stop at once. Writes on other Worker instances may keep working for up to 60 seconds.',
+        ...scoped('admin'),
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', pattern: '^key_' } }],
+        responses: {
+          200: ok(ref('ApiKey')),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
           404: errorRef('NotFound'),
         },
       },
@@ -386,7 +533,7 @@ export const spec = {
         tags: ['Auth'],
         operationId: 'logout',
         summary: 'Revoke the current session token',
-        security: authed,
+        ...scoped('any'),
         responses: {
           200: ok({ type: 'object', properties: { loggedOut: { type: 'boolean' } } }),
           401: errorRef('Unauthorized'),
@@ -398,12 +545,18 @@ export const spec = {
         tags: ['Auth'],
         operationId: 'session',
         summary: 'Describe the current credentials',
-        security: authed,
+        description: 'Works with any valid token, so apps can check what their key may do.',
+        ...scoped('any'),
         responses: {
           200: ok({
             type: 'object',
             properties: {
-              via: { type: 'string', enum: ['api_key', 'session'] },
+              via: { type: 'string', enum: ['api_key', 'session', 'key'] },
+              admin: { type: 'boolean', description: 'True for the master API key and panel sessions.' },
+              keyId: { type: 'string' },
+              name: { type: 'string' },
+              scopes: { type: 'array', items: ref('Scope') },
+              channels: { type: 'array', items: { type: 'string' } },
               expiresAt: { type: ['integer', 'null'] },
             },
           }),
@@ -417,11 +570,60 @@ export const spec = {
       bearer: {
         type: 'http',
         scheme: 'bearer',
-        description: 'The deployment API_KEY, or a session token from POST /auth/login.',
+        description:
+          'The deployment API_KEY (everything), a session token from POST /auth/login (everything), or a scoped key ' +
+          'from POST /keys (only its scopes and channel patterns).',
       },
     },
     schemas: {
       ChannelName: { type: 'string', pattern: '^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$', example: 'my-shop' },
+      Visibility: {
+        type: 'string',
+        enum: ['public', 'private'],
+        description: 'Private channels can only be read with a token that has read access to them.',
+      },
+      Scope: {
+        type: 'string',
+        enum: ['read', 'publish', 'manage'],
+        description:
+          'read: read private channels. publish: send, edit and delete notifications. manage: list, create, ' +
+          'clear and delete channels, change visibility (and read).',
+      },
+      ChannelPattern: {
+        type: 'string',
+        pattern: '^(\\*|[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|[a-z0-9][a-z0-9-]{0,62}\\*)$',
+        description: 'A channel name, a prefix ending in * (user-* matches user-42), or * for every channel.',
+      },
+      ApiKey: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', example: 'key_Ab3dEf9h' },
+          name: { type: 'string' },
+          hint: { type: 'string', description: 'Last 4 characters of the token.' },
+          scopes: { type: 'array', items: ref('Scope') },
+          channels: { type: 'array', items: ref('ChannelPattern') },
+          createdAt: { type: 'integer' },
+          expiresAt: { type: ['integer', 'null'] },
+          lastUsedAt: { type: ['integer', 'null'], description: 'Updated at most once an hour.' },
+          revokedAt: { type: ['integer', 'null'] },
+        },
+      },
+      CreateKeyRequest: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['name', 'scopes', 'channels'],
+        properties: {
+          name: { type: 'string', minLength: 1, maxLength: 100 },
+          scopes: { type: 'array', items: ref('Scope'), minItems: 1 },
+          channels: { type: 'array', items: ref('ChannelPattern'), minItems: 1, maxItems: 50 },
+          expiresInDays: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 3650,
+            description: 'Omit for a key that never expires.',
+          },
+        },
+      },
       NotificationType: { type: 'string', enum: ['info', 'success', 'warning', 'error'], default: 'info' },
       Notification: {
         type: 'object',
@@ -459,6 +661,7 @@ export const spec = {
         type: 'object',
         properties: {
           name: ref('ChannelName'),
+          visibility: ref('Visibility'),
           createdAt: { type: 'integer' },
           totalSent: { type: 'integer' },
           lastActivityAt: { type: ['integer', 'null'] },
@@ -527,7 +730,11 @@ export const spec = {
               type: 'object',
               properties: {
                 channel: { type: 'string' },
-                reason: { type: 'string', enum: ['cleared', 'channel_deleted'] },
+                reason: {
+                  type: 'string',
+                  enum: ['cleared', 'channel_deleted', 'access_revoked'],
+                  description: 'access_revoked: the channel became private (or your key lost access); drop its items.',
+                },
               },
             },
           },
@@ -539,7 +746,11 @@ export const spec = {
           cursor: { type: 'string', description: 'Pass as `since` next time.' },
           hasMore: { type: 'boolean' },
           reset: { type: 'boolean', description: 'Discard local data; items is a fresh snapshot.' },
-          missing: { type: 'array', items: { type: 'string' }, description: 'Requested channels that do not exist.' },
+          missing: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Requested channels that do not exist or that your token cannot read.',
+          },
           pollAfter: { type: 'integer', description: 'Seconds to wait before the next call.' },
         },
       },
@@ -570,6 +781,7 @@ export const spec = {
                   'NOT_FOUND',
                   'METHOD_NOT_ALLOWED',
                   'UNAUTHORIZED',
+                  'FORBIDDEN',
                   'RATE_LIMITED',
                   'NOT_CONFIGURED',
                   'PAYLOAD_TOO_LARGE',
@@ -593,7 +805,11 @@ export const spec = {
     responses: {
       BadRequest: { description: 'Validation failed', content: { 'application/json': { schema: ref('Error') } } },
       Unauthorized: {
-        description: 'Missing or invalid token',
+        description: 'Missing, invalid, expired or revoked token',
+        content: { 'application/json': { schema: ref('Error') } },
+      },
+      Forbidden: {
+        description: 'The key lacks the scope or channel access this needs',
         content: { 'application/json': { schema: ref('Error') } },
       },
       NotFound: { description: 'Not found', content: { 'application/json': { schema: ref('Error') } } },

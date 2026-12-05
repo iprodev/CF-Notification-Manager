@@ -94,5 +94,33 @@ $e = expectError(fn() => $admin->notify(['channel' => 'ok', 'title' => '', 'body
 check($e !== null && ($e->details[0]['path'] ?? '') === 'title', 'details point at title');
 expectError(fn() => (new NotificationClient($base, ['apiKey' => 'wrong-wrong-wrong']))->listChannels(), 'UNAUTHORIZED', 'wrong key');
 
+// Private channels and scoped keys.
+$prefix = 'phpp-' . bin2hex(random_bytes(4));
+$ch     = "$prefix-a";
+check($admin->createChannel($ch, 'private')['visibility'] === 'private', 'create a private channel');
+$admin->notify(['channel' => $ch, 'title' => 'Secret', 'body' => 'x', 'format' => 'text']);
+$anon = $reader->sync([$ch]);
+$r    = $anon->sync();
+check($r['notifications'] === [] && $r['missing'] === [$ch], 'private channel looks missing without a key');
+
+$created = $admin->createKey('php e2e', ['read'], ["$prefix-*"], 1);
+check(str_starts_with($created['token'], 'nmk_'), 'createKey returns the token once');
+$keyClient = new NotificationClient($base, ['apiKey' => $created['token']]);
+check($keyClient->session()['scopes'] === ['read'], 'session describes the key');
+$keySync = $keyClient->sync([$ch]);
+check(count($keySync->sync()['notifications']) === 1, 'read key sees the private channel');
+$e = expectError(fn() => $keyClient->notify(['channel' => $ch, 'title' => 't', 'body' => 'b']), 'FORBIDDEN', 'read key cannot publish');
+check($e !== null && $e->httpStatus === 403, 'status is 403');
+
+$admin->setChannelVisibility($ch, 'public');
+check(count($anon->sync()['notifications']) === 1, 'public channel is readable without a key');
+$admin->setChannelVisibility($ch, 'private');
+$r = $anon->sync();
+check($r['notifications'] === [] && count($r['removed']) === 1, 'private again drops local items');
+
+check(count(array_filter($admin->listKeys(), fn($k) => $k['id'] === $created['key']['id'])) === 1, 'listKeys');
+check($admin->revokeKey($created['key']['id'])['revokedAt'] !== null, 'revokeKey');
+expectError(fn() => $keySync->sync(), 'UNAUTHORIZED', 'revoked key');
+
 echo $failures ? "FAILED ($failures)\n" : "OK\n";
 exit($failures ? 1 : 0);

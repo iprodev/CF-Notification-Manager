@@ -41,3 +41,24 @@ admin.update_notification("my-shop", &n.id, Patch { title: Some("Order shipped".
 ```
 
 Errors are `cf_notifications::Error`, which has `code`, `status`, `details` and `retry_after`.
+
+## Private channels and keys
+
+Public channels need no key. For private channels pass a key with only the `read` scope; it is sent with every request:
+
+```rust
+use cf_notifications::{NewKey, NotificationClient, Scope, Visibility};
+
+let reader = NotificationClient::builder(url).api_key("nmk_…").build(); // read-only key
+
+// With the master key (server side):
+let created = admin
+    .create_key(&NewKey { name: "Billing bot".into(), scopes: vec![Scope::Publish], channels: vec!["billing-*".into()], expires_in_days: Some(365) })
+    .await?;
+// created.token is shown only once
+admin.create_channel_with("team-alerts", Visibility::Private).await?;
+admin.set_channel_visibility("team-alerts", Visibility::Public).await?;
+admin.revoke_key(&created.key.id).await?;
+```
+
+Outside the key's scopes or channels you get an `Error` with code `FORBIDDEN` (status 403).

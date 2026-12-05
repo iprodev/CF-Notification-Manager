@@ -30,7 +30,10 @@ function wp_remote_get($url, $args) {
     $GLOBALS['wp']['http_calls']++;
     $headers = [];
     $ch = curl_init($url);
-    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => $args['timeout'] ?? 5,
+    $sent = [];
+    foreach ($args['headers'] ?? [] as $k => $v) { $sent[] = "$k: $v"; }
+    $GLOBALS['wp']['last_headers'] = $args['headers'] ?? [];
+    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => $args['timeout'] ?? 5, CURLOPT_HTTPHEADER => $sent,
         CURLOPT_HEADERFUNCTION => function ($c, $line) use (&$headers) {
             if (strpos($line, ':') !== false) { [$k, $v] = explode(':', $line, 2); $headers[strtolower(trim($k))] = trim($v); }
             return strlen($line);
@@ -156,5 +159,28 @@ check(!isset($GLOBALS['wp']['options']['cfn_state_myplugin']) && !isset($GLOBALS
 
 api('DELETE', "/channels/$a");
 api('DELETE', "/channels/$b");
+
+// ─── Private channel with a read-only key ────────────────────────────────────
+$p = 'wpp-' . bin2hex(random_bytes(4));
+api('POST', '/channels', ['name' => $p, 'visibility' => 'private']);
+api('POST', '/notify', ['channel' => $p, 'title' => 'Members only', 'body' => 'x', 'format' => 'text']);
+$anon = new AdminNotice(['api_base_url' => $base, 'channel' => $p, 'notice_id' => 'anon']);
+check(!str_contains(render($anon), 'Members only'), 'private channel is hidden without a key');
+$key = api('POST', '/keys', ['name' => 'wp e2e', 'scopes' => ['read'], 'channels' => [$p]])['data'];
+$keyed = new AdminNotice(['api_base_url' => $base, 'channel' => $p, 'notice_id' => 'keyed', 'api_key' => $key['token']]);
+check(str_contains(render($keyed), 'Members only'), 'api_key reads the private channel');
+check(($GLOBALS['wp']['last_headers']['Authorization'] ?? '') === 'Bearer ' . $key['token'], 'api_key is sent as a Bearer token');
+api('PATCH', "/channels/$p", ['visibility' => 'public']);
+expireSync('anon');
+check(str_contains(render($anon), 'Members only'), 'public again: shown without a key');
+api('PATCH', "/channels/$p", ['visibility' => 'private']);
+expireSync('anon');
+check(!str_contains(render($anon), 'Members only'), 'private again: stored copy is dropped');
+api('DELETE', '/keys/' . $key['key']['id']);
+expireSync('keyed');
+render($keyed);
+check(($GLOBALS['wp']['options']['cfn_state_keyed']['failures'] ?? 0) === 1, 'a revoked key backs off like an outage');
+api('DELETE', "/channels/$p");
+
 echo $failures ? "FAILED ($failures)\n" : "OK\n";
 exit($failures ? 1 : 0);

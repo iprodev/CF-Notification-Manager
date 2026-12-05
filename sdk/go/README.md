@@ -39,3 +39,23 @@ _, err = admin.UpdateNotification(ctx, "my-shop", n.ID, cfn.Patch{Title: cfn.Str
 ```
 
 Errors are `*cfn.APIError`, which has `Code`, `HTTPStatus`, `Details` and `RetryAfter`. Use `errors.As` to inspect them.
+
+## Private channels and keys
+
+Public channels need no key. For private channels pass a key with only the `read` scope; it is sent with every request:
+
+```go
+reader := cfnotifications.New(url, cfnotifications.WithAPIKey("nmk_…")) // read-only key
+
+// With the master key (server side):
+created, err := admin.CreateKey(ctx, cfnotifications.CreateKeyInput{
+	Name: "Billing bot", Scopes: []cfnotifications.Scope{cfnotifications.ScopePublish}, Channels: []string{"billing-*"},
+})
+// created.Token is shown only once
+admin.CreateChannel(ctx, "team-alerts", cfnotifications.Private)
+admin.SetChannelVisibility(ctx, "team-alerts", cfnotifications.Public)
+admin.RevokeKey(ctx, created.Key.ID)
+info, err := reader.Session(ctx) // info.Scopes, info.Channels
+```
+
+Outside the key's scopes or channels you get an `*APIError` with code `FORBIDDEN` (403).

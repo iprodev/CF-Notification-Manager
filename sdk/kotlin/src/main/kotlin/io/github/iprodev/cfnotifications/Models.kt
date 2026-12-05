@@ -16,6 +16,65 @@ public enum class NotificationType {
     public val apiName: String get() = name.lowercase()
 }
 
+/** Who can read a channel: anyone who knows the name, or only keys with read access. */
+@Serializable
+public enum class Visibility {
+    @SerialName("public") PUBLIC,
+    @SerialName("private") PRIVATE;
+
+    /** Value used by the API. */
+    public val apiName: String get() = name.lowercase()
+}
+
+/** A permission of an API key. */
+@Serializable
+public enum class Scope {
+    /** Read private channels. */
+    @SerialName("read") READ,
+
+    /** Send, edit and delete notifications. */
+    @SerialName("publish") PUBLISH,
+
+    /** List, create, clear and delete channels; change visibility. */
+    @SerialName("manage") MANAGE;
+
+    /** Value used by the API. */
+    public val apiName: String get() = name.lowercase()
+}
+
+/** A scoped API key. The token itself is only returned by `createKey`. */
+@Serializable
+public data class ApiKey(
+    val id: String,
+    val name: String,
+    /** Last 4 characters of the token. */
+    val hint: String = "",
+    val scopes: List<Scope> = emptyList(),
+    /** Channel names, prefixes ending in `*`, or `*`. */
+    val channels: List<String> = emptyList(),
+    val createdAt: Long,
+    val expiresAt: Long? = null,
+    val lastUsedAt: Long? = null,
+    val revokedAt: Long? = null,
+)
+
+/** Result of `createKey`: store [token] safely, it is not shown again. */
+@Serializable
+public data class CreatedKey(val key: ApiKey, val token: String)
+
+/** The credentials in use, from `session()`. */
+@Serializable
+public data class SessionInfo(
+    /** `api_key`, `session` or `key`. */
+    val via: String,
+    val admin: Boolean = false,
+    val keyId: String? = null,
+    val name: String? = null,
+    val scopes: List<Scope> = emptyList(),
+    val channels: List<String> = emptyList(),
+    val expiresAt: Long? = null,
+)
+
 /** A notification as returned by the API. Times are Unix milliseconds. */
 @Serializable
 public data class Notification(
@@ -111,6 +170,7 @@ public data class ChannelStats(val total: Int = 0, val byType: Map<NotificationT
 @Serializable
 public data class Channel(
     val name: String,
+    val visibility: Visibility = Visibility.PUBLIC,
     val createdAt: Long,
     val totalSent: Int = 0,
     val lastActivityAt: Long? = null,

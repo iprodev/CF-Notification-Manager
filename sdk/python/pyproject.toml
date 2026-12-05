@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cf-notification-client"
-version = "2.0.0"
+version = "2.1.0"
 description = "Client for the Notification Manager API on Cloudflare Workers: incremental sync and publishing, standard library only."
 readme = "README.md"
 requires-python = ">=3.9"

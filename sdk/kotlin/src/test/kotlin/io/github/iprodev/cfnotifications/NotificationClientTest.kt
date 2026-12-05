@@ -145,4 +145,50 @@ class NotificationClientTest {
             job.cancel()
         }
     }
+
+    @Test
+    fun privateChannelsAndScopedKeys() = runBlocking {
+        if (base.isEmpty()) return@runBlocking println("skipped: NM_BASE_URL not set")
+        val admin = NotificationClient(base, apiKey = key)
+        val prefix = uniq()
+        val ch = "$prefix-a"
+        assertEquals(Visibility.PRIVATE, admin.createChannel(ch, Visibility.PRIVATE).visibility)
+        admin.notify(NotifyInput(ch, "Secret", "x", format = "text"))
+
+        val anon = NotificationClient(base).sync(listOf(ch))
+        var r = anon.sync()
+        assertTrue(r.notifications.isEmpty())
+        assertEquals(listOf(ch), r.missing)
+
+        val created = admin.createKey("kotlin e2e", listOf(Scope.READ), listOf("$prefix-*"), expiresInDays = 1)
+        assertTrue(created.token.startsWith("nmk_"))
+        val keyed = NotificationClient(base, apiKey = created.token)
+        assertEquals(listOf(Scope.READ), keyed.session().scopes)
+        val sync = keyed.sync(listOf(ch))
+        assertEquals(listOf("Secret"), sync.sync().notifications.map { it.title })
+        val forbidden = assertFailsWith<NotificationApiException> { keyed.notify(NotifyInput(ch, "t", "b")) }
+        assertEquals("FORBIDDEN" to 403, forbidden.code to forbidden.status)
+
+        // Live with the key in the Authorization header; revoking the key ends the flow.
+        val results = kotlinx.coroutines.channels.Channel<SyncResult>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val errors = mutableListOf<Throwable>()
+        val job = launch { keyed.sync(listOf(ch)).live(onError = { errors += it }).collect { results.send(it) } }
+        withTimeout(10_000) {
+            assertEquals(listOf("Secret"), results.receive().notifications.map { it.title })
+        }
+
+        admin.setChannelVisibility(ch, Visibility.PUBLIC)
+        assertEquals(1, anon.sync().notifications.size)
+        admin.setChannelVisibility(ch, Visibility.PRIVATE)
+        r = anon.sync()
+        assertTrue(r.notifications.isEmpty())
+        assertEquals(1, r.removed.size)
+
+        assertTrue(admin.listKeys().any { it.id == created.key.id })
+        assertTrue(admin.revokeKey(created.key.id).revokedAt != null)
+        withTimeout(10_000) { job.join() }
+        assertEquals("UNAUTHORIZED", (errors.last() as NotificationApiException).code)
+        val revoked = assertFailsWith<NotificationApiException> { sync.sync() }
+        assertEquals(401, revoked.status)
+    }
 }

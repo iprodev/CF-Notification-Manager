@@ -1,6 +1,6 @@
 # Notification Manager API
 
-A self-hosted notification service that runs on Cloudflare Workers. You publish notifications to **channels** with an API key. Websites, apps, WordPress plugins, scripts and AI agents read those channels without credentials and keep in sync with a single efficient request.
+A self-hosted notification service that runs on Cloudflare Workers. You publish notifications to **channels** with an API key. Websites, apps, WordPress plugins, scripts and AI agents read public channels without credentials, read private channels with a read-only key, and keep in sync with a single efficient request.
 
 - **Base URL:** `{BASE_URL}` — every path below is relative to it.
 - **Machine-readable:** [`/openapi.json`](/openapi.json) (OpenAPI 3.1), [`/llms.txt`](/llms.txt) and [`/llms-full.txt`](/llms-full.txt).
@@ -14,10 +14,10 @@ A self-hosted notification service that runs on Cloudflare Workers. You publish 
 | Notification | A message with a `title`, an HTML `body`, a plain-text `bodyText`, a `type` (`info`, `success`, `warning`, `error`), an optional `url` and an optional JSON `data` object. |
 | TTL | Every notification expires. The default is 7 days; the minimum is 60 seconds; the maximum is 30 days (configurable). Expired notifications disappear from all responses. |
 | Feed cursor | A number returned by `GET /feed`. Send it back as `since` to receive only what changed. |
+| Visibility | A **public** channel can be read by anyone who knows its name. A **private** channel can only be read with a key that has read access to it. |
+| Scoped key | A key (`nmk_…`) you create for one app or server, limited to some permissions (`read`, `publish`, `manage`) and some channels. Revocable at any time. |
 
-**Who can do what:** reading a channel is public. Everything that changes data needs `Authorization: Bearer <token>`.
-
-> Channels are publicly readable by anyone who knows the name. Use a long, hard-to-guess channel name (for example `orders-7f3k9q2m`) for anything that should not be public, and never put secrets in a notification.
+**Who can do what:** reading a public channel needs no token. Reading a private channel and everything that changes data needs `Authorization: Bearer <token>`. See [Access control](#access-control).
 
 ## Quick start
 
@@ -30,7 +30,7 @@ curl -X POST {BASE_URL}/notify \
   -d '{"channel": "my-shop", "title": "New order", "body": "Order #1042 was placed", "type": "success"}'
 ```
 
-**2. Read it** (no key needed):
+**2. Read it** (no key needed for a public channel):
 
 ```bash
 curl "{BASE_URL}/feed?channels=my-shop"
@@ -46,10 +46,13 @@ That is all most clients need. The rest of this page explains each part in detai
 
 ## Authentication
 
-Send a token in the `Authorization` header: `Authorization: Bearer <token>`. Two kinds of token work:
+Send a token in the `Authorization` header: `Authorization: Bearer <token>`. Three kinds of token work:
 
-- **API key** — the `API_KEY` secret of the deployment (at least 8 characters). Use it for servers, scripts, CI jobs and agents that publish notifications. It never expires; rotate it with `wrangler secret put API_KEY`.
-- **Session token** — returned by `POST /auth/login` with the panel username and password. It starts with `nms_`, expires after 12 hours by default and can be revoked with `POST /auth/logout`. The admin panel uses this.
+- **Master API key** — the `API_KEY` secret of the deployment (at least 8 characters). It can do everything, including creating other keys. Keep it on your own servers. It never expires; rotate it with `wrangler secret put API_KEY`.
+- **Scoped key** — starts with `nmk_`. Created with `POST /keys` or in the admin panel, limited to some [scopes](#scopes) and channels, optionally with an expiry, and revocable at any time. Give each app, site or server its own.
+- **Session token** — returned by `POST /auth/login` with the panel username and password. It starts with `nms_`, expires after 12 hours by default and can be revoked with `POST /auth/logout`. The admin panel uses this; it can do everything the master key can.
+
+`GET /auth/session` describes any valid token: who it belongs to, its scopes and its channels.
 
 ```bash
 curl -X POST {BASE_URL}/auth/login \
@@ -59,6 +62,68 @@ curl -X POST {BASE_URL}/auth/login \
 ```
 
 Login is protected against guessing: after 5 wrong attempts from one IP address within 15 minutes, that address is locked for 15 minutes and gets `429` with a `Retry-After` header. If `UI_PASSWORD` is missing or shorter than 8 characters, login is disabled and returns `503 NOT_CONFIGURED`.
+
+## Access control
+
+### Private channels
+
+Every channel is **public** or **private**. Anyone who knows a public channel's name can read it. A private channel behaves exactly as if it did not exist for readers without access: `/feed` and the WebSocket list it in `meta.missing`, and `GET /notifications/:channel` answers `404`. Readers with access see it normally.
+
+New channels get the visibility in `DEFAULT_CHANNEL_VISIBILITY` (`public` unless you change it). Choose it when creating a channel, or change it later:
+
+```bash
+curl -X POST {BASE_URL}/channels -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"name": "team-alerts", "visibility": "private"}'
+
+curl -X PATCH {BASE_URL}/channels/team-alerts -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"visibility": "public"}'
+```
+
+Changing visibility takes effect immediately, also for clients that are already connected:
+
+- **Public → private:** open WebSockets without access receive a `cleared` entry with `reason: "access_revoked"`, and `/feed` lists the channel in `meta.missing`. Clients should drop what they hold for that channel (the SDKs do).
+- **Private → public:** readers that could not see the channel receive its current notifications on their next `/feed` call or WebSocket message.
+
+`POST /channels` never changes an existing channel; use `PATCH` for that.
+
+### Scopes
+
+A scoped key has one or more scopes and a list of channel patterns:
+
+| Scope | Allows |
+|-------|--------|
+| `read` | Reading private channels that match the key's patterns (`/feed`, `/ws`, `GET /notifications/…`). Public channels need no key at all. |
+| `publish` | `POST /notify`, `POST /broadcast`, editing and deleting notifications in matching channels. |
+| `manage` | Listing (only matching channels), creating, clearing and deleting channels, changing visibility. Also reads matching private channels. |
+
+Channel patterns are exact names (`my-shop`), prefixes ending in `*` (`user-*` matches `user-42`) or `*` for every channel. A request outside the key's scopes or channels gets `403 FORBIDDEN`. `POST /broadcast` with `"all": true` sends to every existing channel the key may publish to. Only the master API key and panel sessions can manage keys.
+
+### Creating and revoking keys
+
+In the admin panel, open **Keys**. Or with the API:
+
+```bash
+curl -X POST {BASE_URL}/keys -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"name": "Android app", "scopes": ["read"], "channels": ["user-*"], "expiresInDays": 365}'
+# → {"success":true,"data":{"key":{"id":"key_…","hint":"x7Qa", …},"token":"nmk_…"}}
+```
+
+The `token` is shown **only once**; the server stores only its hash. `GET /keys` lists keys (never their tokens) with `lastUsedAt` and `revokedAt`. `DELETE /keys/:id` revokes a key:
+
+- Reads with it fail at once (`401`), and its open WebSockets are closed with code `4001`.
+- Writes may keep working for up to 60 seconds on Worker instances that recently checked the key.
+
+### Reading with a key
+
+Send the key like any other token: `Authorization: Bearer nmk_…`. Browsers cannot set headers on WebSockets, so `/ws` (and the other read endpoints) also accept `?token=nmk_…`. Prefer the header wherever you can, because URLs can end up in logs.
+
+A read request with an invalid, expired or revoked token gets `401` — it is not treated as anonymous, so a broken key is noticed instead of silently showing only public channels.
+
+### Recommendations
+
+- **Never ship the master key or a `publish`/`manage` key in an app, web page or plugin.** Anything shipped to users can be extracted. Ship a key with only `read`, limited to the channels the app needs, and publish from your server.
+- Give every app, site and server its own key so you can revoke one without affecting the others, and set `expiresInDays` for keys that should not live forever.
+- Use private channels for anything that should not be public, and still never put passwords or other secrets in a notification.
 
 ## Sending notifications
 
@@ -125,7 +190,7 @@ Response: `{ "sent": 2, "channels": ["shop-a", "shop-b"], "notifications": [{ "c
 
 ## Reading notifications
 
-There are two read endpoints. Both are public and return only notifications that have not expired.
+Public channels need no token. Private channels need a token with read access (see [Access control](#access-control)); without it they behave as if they did not exist. Every read endpoint returns only notifications that have not expired.
 
 | Endpoint | Use it for |
 |----------|-----------|
@@ -160,11 +225,11 @@ Without `since` you get a **snapshot**: the newest notifications of the requeste
 |-------|---------|
 | `data.items` | Notifications that are new or were edited. Replace any copy you hold with the same `id`. |
 | `data.deleted` | Notifications that were deleted, expired or pushed out by the per-channel limit (`reason`: `deleted`, `expired`, `evicted`). Remove them. |
-| `data.cleared` | Channels that were emptied or deleted (`reason`: `cleared`, `channel_deleted`). Remove everything you hold for that channel. |
+| `data.cleared` | Channels that were emptied, deleted or made private (`reason`: `cleared`, `channel_deleted`, `access_revoked`). Remove everything you hold for that channel. |
 | `meta.cursor` | Send this as `since` next time. Store it together with your local copy. |
 | `meta.hasMore` | `true` when more changes are waiting. Call again right away with the new cursor. |
 | `meta.reset` | `true` when your cursor was too old or unknown. `items` then holds a fresh snapshot: drop your local copy and start over from it. |
-| `meta.missing` | Requested channels that do not exist (yet). They appear as soon as something is sent to them. |
+| `meta.missing` | Requested channels that do not exist (yet), or private channels your token cannot read. Remove anything you hold for them. They appear as soon as they exist and you may read them. |
 | `meta.pollAfter` | Seconds to wait before the next call (0 when `hasMore` is true). |
 
 Apply a response in this order: `cleared`, then `deleted`, then `items`. Also drop anything whose `expiresAt` has passed — expired notifications are reported in `deleted` a few minutes after they expire.
@@ -177,7 +242,7 @@ Clients that stay open, such as a web page, a mobile app in the foreground or a 
 {BASE_URL}/ws?channels=my-shop,server-alerts&since=<cursor>   (use wss:// instead of https://)
 ```
 
-`channels` and `since` work as in `/feed`. The server first sends one or more **sync** messages, which are the same pages `/feed` would return. After that it sends a **changes** message whenever something changes:
+`channels` and `since` work as in `/feed`. For private channels add `token=<key>` (browsers cannot set headers on WebSockets) or send `Authorization: Bearer <key>` where your client allows it. The server first sends one or more **sync** messages, which are the same pages `/feed` would return. After that it sends a **changes** message whenever something changes:
 
 ```json
 {"type": "sync",    "data": {"items": [], "deleted": [], "cleared": []}, "meta": {"cursor": "1187", "hasMore": false, "reset": false, "missing": []}}
@@ -189,8 +254,9 @@ Clients that stay open, such as a web page, a mobile app in the foreground or a 
 - **Heartbeat:** browsers should send the text `ping` every few minutes; the answer is `pong`. If no `pong` arrives within about 15 seconds, reconnect. Native clients can use protocol-level ping frames instead, which cost nothing.
 - Close the socket when the page is hidden or the app goes to the background, and reconnect with the cursor when it comes back.
 - Sending anything other than `ping` returns an error message. To change channels, open a new connection.
+- Close code `4001` means the token expired, was revoked, or the session logged out. Do not reconnect with the same token.
 
-**Cost:** opening a connection counts as one request. Messages the server sends you are free, and a client that stays connected all day uses only a handful of requests instead of hundreds. Errors: `426 UPGRADE_REQUIRED` for a normal HTTP request, `400` for invalid channels, `429` when rate-limited and `503 UNAVAILABLE` when too many sockets are open (poll `/feed` instead).
+**Cost:** opening a connection counts as one request. Messages the server sends you are free, and a client that stays connected all day uses only a handful of requests instead of hundreds. Errors: `426 UPGRADE_REQUIRED` for a normal HTTP request, `400` for invalid channels, `401` for an invalid token, `429` when rate-limited and `503 UNAVAILABLE` when too many sockets are open (poll `/feed` instead).
 
 ### GET /notifications/:channel — browse one channel
 
@@ -292,17 +358,19 @@ while True:
 
 ## Managing notifications and channels
 
-All of these need authentication.
+All of these need authentication: the master API key, a panel session, or a scoped key with the scope shown.
 
-| Request | What it does |
-|---------|--------------|
-| `PATCH /notifications/:channel/:id` | Change `title`, `body` (with optional `format`), `type`, `url` or `data`. Send `null` for `url` or `data` to remove them. The expiry time does not change. Edited notifications show up in `/feed` again with a newer `updatedAt`. |
-| `DELETE /notifications/:channel/:id` | Delete one notification. |
-| `DELETE /notifications/:channel` | Delete every notification in a channel; the channel stays. |
-| `GET /channels` | All channels with counts per type. |
-| `POST /channels` | Create a channel: `{ "name": "my-shop" }`. Returns `201` when created and `200` when it already existed (`meta.created` tells which). |
-| `GET /channels/:channel/stats` | Active notifications per type for one channel. |
-| `DELETE /channels/:channel` | Delete a channel and all of its notifications. |
+| Request | Scope | What it does |
+|---------|-------|--------------|
+| `PATCH /notifications/:channel/:id` | `publish` | Change `title`, `body` (with optional `format`), `type`, `url` or `data`. Send `null` for `url` or `data` to remove them. The expiry time does not change. Edited notifications show up in `/feed` again with a newer `updatedAt`. |
+| `DELETE /notifications/:channel/:id` | `publish` | Delete one notification. |
+| `DELETE /notifications/:channel` | `manage` | Delete every notification in a channel; the channel stays. |
+| `GET /channels` | `manage` | All channels with counts per type. |
+| `POST /channels` | `manage` | Create a channel: `{ "name": "my-shop", "visibility": "private" }` (`visibility` is optional). Returns `201` when created and `200` when it already existed (`meta.created` tells which). |
+| `PATCH /channels/:channel` | `manage` | Change visibility: `{ "visibility": "public" }` or `"private"`. |
+| `GET /channels/:channel/stats` | `manage` | Active notifications per type for one channel. |
+| `DELETE /channels/:channel` | `manage` | Delete a channel and all of its notifications. |
+| `GET /keys`, `POST /keys`, `DELETE /keys/:id` | master key or session | List, create and revoke scoped keys. See [Access control](#access-control). |
 
 Each channel keeps at most 1,000 notifications (configurable). When a new one would exceed the limit, the oldest one is removed and reported in `/feed` with `reason: "evicted"`.
 
@@ -331,6 +399,7 @@ Each channel keeps at most 1,000 notifications (configurable). When a new one wo
 ```ts
 {
   name: string;
+  visibility: "public" | "private";
   createdAt: number;
   totalSent: number;           // every notification ever sent, including expired ones
   lastActivityAt: number | null;
@@ -368,7 +437,8 @@ Every error has the same shape:
 | `INVALID_CHANNEL` | 400 | A channel name breaks the naming rules. |
 | `INVALID_QUERY` | 400 | A query parameter is invalid. |
 | `INVALID_CURSOR` | 400 | The list cursor is invalid or was created with a different `order`/`type`. |
-| `UNAUTHORIZED` | 401 | Missing, wrong or expired token, or wrong login. |
+| `UNAUTHORIZED` | 401 | Missing, wrong, expired or revoked token, or wrong login. Read endpoints also return it for an invalid token. |
+| `FORBIDDEN` | 403 | The token is valid but its key lacks the scope or channel access this request needs. |
 | `NOT_FOUND` | 404 | The channel, notification or route does not exist. |
 | `METHOD_NOT_ALLOWED` | 405 | The path exists but not with this method; see the `Allow` header. |
 | `IDEMPOTENCY_CONFLICT` | 409 | An `Idempotency-Key` was reused with a different body. |
@@ -397,6 +467,8 @@ Every error has the same shape:
 | Open WebSocket connections | 10,000 per deployment |
 | Failed logins | 5 per 15 minutes per IP, then a 15-minute lock |
 | Session lifetime | 12 hours |
+| Scoped keys | 1,000 active; 1–50 channel patterns each; expiry up to 3,650 days |
+| Revoked key reaching writes | up to 60 seconds (reads: immediately) |
 
 Cloudflare's own free-plan limits apply on top: 100,000 Worker requests, 100,000 Durable Object requests, 5 million SQLite rows read and 100,000 rows written per day. See [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) and [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/).
 
@@ -405,11 +477,11 @@ Cloudflare's own free-plan limits apply on top: 100,000 Worker requests, 100,000
 If you are an automated agent using this API:
 
 1. Read [`/openapi.json`](/openapi.json) for exact schemas. The base URL is the origin you fetched this document from.
-2. **Publishing:** `POST /notify` with `Authorization: Bearer <API key>` and `Content-Type: application/json`. Prefer `"format": "text"` unless you need formatting. Always send an `Idempotency-Key` header (for example a hash of the event) so retries never create duplicates.
-3. **Reading:** if you can hold a WebSocket open, connect to `/ws?channels=…` and apply its messages. Otherwise use `GET /feed?channels=…` and store `meta.cursor`; pass it as `since` next time. Do not call more often than `meta.pollAfter` seconds unless `meta.hasMore` is `true`.
-4. **Errors:** on `400`, read `error.details` and fix the request rather than retrying it unchanged. On `429`, wait `Retry-After` seconds. On `5xx`, retry with exponential backoff.
+2. **Publishing:** `POST /notify` with `Authorization: Bearer <key>` (a key with the `publish` scope, or the master key) and `Content-Type: application/json`. Prefer `"format": "text"` unless you need formatting. Always send an `Idempotency-Key` header (for example a hash of the event) so retries never create duplicates.
+3. **Reading:** public channels need no key; for private channels send a key with the `read` scope. If you can hold a WebSocket open, connect to `/ws?channels=…` and apply its messages. Otherwise use `GET /feed?channels=…` and store `meta.cursor`; pass it as `since` next time. Do not call more often than `meta.pollAfter` seconds unless `meta.hasMore` is `true`.
+4. **Errors:** on `400`, read `error.details` and fix the request rather than retrying it unchanged. `401` means the token is wrong, expired or revoked and `403` means it lacks a scope or channel: neither goes away by retrying. On `429`, wait `Retry-After` seconds. On `5xx`, retry with exponential backoff.
 5. Use `bodyText` when you pass notification content to a language model or show it as plain text.
-6. Never put secrets, passwords or personal data in notifications: channels are readable by anyone who knows their name.
+6. Never put secrets or passwords in notifications. Public channels are readable by anyone who knows their name; use private channels for anything else. `GET /auth/session` tells you what your key may do.
 
 ## Client SDKs
 
@@ -447,7 +519,15 @@ final sub = sync.live().listen((r) => setState(() => items = r.notifications));
 // AppLifecycleState.paused → sub.pause();  resumed → sub.resume();
 ```
 
-Publishing uses the same client with an API key, on a server only: `notify`, `broadcast`, `updateNotification`, `deleteNotification`, `clearChannel` and the channel methods. Each SDK's README has the details.
+Every SDK takes an optional key (`apiKey`) and sends it with each request, so the same code reads private channels when given a read-only key:
+
+```js
+const client = new NotificationClient('{BASE_URL}', { apiKey: 'nmk_…' }); // a key with only the "read" scope
+```
+
+FeedSync drops a channel's notifications when the channel is cleared, made private (`access_revoked`) or listed in `missing`, and `live()` stops with an `UNAUTHORIZED` error when the key is revoked.
+
+Publishing uses the same client with a `publish` key or the master key, on a server only: `notify`, `broadcast`, `updateNotification`, `deleteNotification`, `clearChannel` and the channel methods (including `setChannelVisibility`). With the master key the SDKs also manage keys (`createKey`, `listKeys`, `revokeKey`). Each SDK's README has the details.
 
 ## Deploying your own copy
 
@@ -483,8 +563,18 @@ Settings live in `wrangler.jsonc` under `vars`:
 | `MIN_POLL_INTERVAL_SECONDS` | `60` | Value of `meta.pollAfter`. Raise it to save requests. |
 | `PUBLIC_RATE_LIMIT_PER_MINUTE` | `120` | Public reads per IP per minute. |
 | `ADMIN_CORS_ORIGINS` | empty | Comma-separated origins allowed to call write endpoints from a browser. Empty means same-origin only. Public reads always allow every origin. |
+| `DEFAULT_CHANNEL_VISIBILITY` | `public` | Visibility of new channels, including those created by sending to a new name. Set `private` to make every new channel private. |
 
-Secrets: `UI_PASSWORD` enables the panel login and `API_KEY` enables programmatic access. Both need at least 8 characters; set them with `wrangler secret put` or through the GitHub workflow, never in `wrangler.jsonc`.
+Secrets: `UI_PASSWORD` enables the panel login and `API_KEY` is the master key for programmatic access (scoped keys are created from it or from the panel). Both need at least 8 characters; set them with `wrangler secret put` or through the GitHub workflow, never in `wrangler.jsonc`.
+
+## Changes in version 2.1
+
+- **Private channels** (`visibility`), set on `POST /channels`, changed with `PATCH /channels/:channel`, with `DEFAULT_CHANNEL_VISIBILITY` for new channels.
+- **Scoped API keys** (`read`, `publish`, `manage`, limited to channel patterns, optional expiry, revocable): `GET`/`POST /keys`, `DELETE /keys/:id`, and a **Keys** page in the panel.
+- Read endpoints accept a token (header or `?token=`); an invalid token now gets `401` there instead of being ignored. New error `403 FORBIDDEN`.
+- `GET /auth/session` works with any valid token and returns its scopes and channels.
+- `cleared` entries can have the reason `access_revoked`; `meta.missing` also lists private channels you cannot read.
+- Existing deployments keep working unchanged: every existing channel stays public.
 
 ## Changes in version 2
 

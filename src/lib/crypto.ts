@@ -30,9 +30,18 @@ export function base64UrlDecode(input: string): Uint8Array {
 }
 
 export const SESSION_PREFIX = 'nms_';
+export const KEY_PREFIX = 'nmk_';
 
 export function newSessionToken(): string {
   return SESSION_PREFIX + base64UrlEncode(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+export function newKeyToken(): string {
+  return KEY_PREFIX + base64UrlEncode(crypto.getRandomValues(new Uint8Array(24)));
+}
+
+export function newKeyId(): string {
+  return 'key_' + base64UrlEncode(crypto.getRandomValues(new Uint8Array(9)));
 }
 
 /** Stable JSON (sorted keys) for request fingerprints. */

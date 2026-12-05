@@ -66,3 +66,23 @@ await admin.updateNotification('my-shop', id, title: 'Order shipped', removeUrl:
 ```
 
 Errors throw `NotificationApiException`, which has `code`, `status`, `details` and `retryAfter`. Run `dart run example/main.dart <url> <channel>` to see live output in a terminal.
+
+## Private channels and keys
+
+Public channels need no key. For private channels pass a key with only the `read` scope; it is sent with every request and, for `live()`, as `?token=` (Flutter web cannot set WebSocket headers):
+
+```dart
+final reader = NotificationClient(url, apiKey: 'nmk_…'); // read-only key
+reader.sync(['team-alerts']).live().listen(show, onError: (Object e) {
+  if (e is NotificationApiException && e.code == 'UNAUTHORIZED') askForNewKey(); // the stream closes
+});
+
+// With the master key (server side):
+final created = await admin.createKey(name: 'Billing bot', scopes: [KeyScope.publish], channels: ['billing-*']);
+// created.token is shown only once
+await admin.createChannel('team-alerts', visibility: ChannelVisibility.private);
+await admin.setChannelVisibility('team-alerts', ChannelVisibility.public);
+await admin.revokeKey(created.key.id);
+```
+
+Outside the key's scopes or channels you get `NotificationApiException` with code `FORBIDDEN` (403).

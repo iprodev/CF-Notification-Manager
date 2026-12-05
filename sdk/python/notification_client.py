@@ -3,7 +3,9 @@ Notification Manager API — Python SDK (v2)
 
 Standard library only. Python 3.9+.
 
-Reading is public; writing needs an API key.
+Public channels can be read without a key. Private channels need a key with the
+"read" scope; writing needs "publish" or "manage" (or the master API key).
+Apps that only show notifications should get a read-only key.
 
 Keep a local copy of several channels in sync (one request per poll):
 
@@ -45,8 +47,10 @@ __all__ = [
     "NotificationAPIError",
 ]
 
-SDK_VERSION = "2.0.0"
+SDK_VERSION = "2.1.0"
 NotificationType = Literal["info", "success", "warning", "error"]
+Visibility = Literal["public", "private"]
+Scope = Literal["read", "publish", "manage"]
 
 _UNSET: Any = object()
 
@@ -182,6 +186,8 @@ class NotificationClient:
         timeout: float = 15.0,
         user_agent: str = f"cf-notifications-python/{SDK_VERSION}",
     ) -> None:
+        """`api_key` is the master API key or a scoped key (nmk_…). It is sent with every
+        request: reads need it only for private channels, writes always."""
         if not base_url:
             raise ValueError("base_url is required")
         self._base_url = base_url.rstrip("/")
@@ -189,7 +195,7 @@ class NotificationClient:
         self._timeout = timeout
         self._user_agent = user_agent
 
-    # ─── Reading (public) ─────────────────────────────────────────────────────
+    # ─── Reading (public channels need no key) ────────────────────────────────
 
     def feed(self, channels: Iterable[str], since: Optional[str] = None, limit: Optional[int] = None) -> FeedResult:
         """Incremental sync for up to 50 channels: a snapshot without `since`, only changes with it."""
@@ -342,14 +348,51 @@ class NotificationClient:
     def list_channels(self) -> List[Dict[str, Any]]:
         return self._request("GET", "/channels", auth=True)["data"]
 
-    def create_channel(self, name: str) -> Dict[str, Any]:
-        return self._request("POST", "/channels", {"name": name}, auth=True)["data"]
+    def create_channel(self, name: str, visibility: Optional[Visibility] = None) -> Dict[str, Any]:
+        """Idempotent: an existing channel is returned unchanged. `visibility` defaults to the server setting."""
+        body: Dict[str, Any] = {"name": name}
+        if visibility is not None:
+            body["visibility"] = visibility
+        return self._request("POST", "/channels", body, auth=True)["data"]
+
+    def set_channel_visibility(self, name: str, visibility: Visibility) -> Dict[str, Any]:
+        """Makes a channel public or private. Readers that lose access drop its notifications."""
+        return self._request("PATCH", f"/channels/{_q(name)}", {"visibility": visibility}, auth=True)["data"]
 
     def delete_channel(self, name: str) -> int:
         return self._request("DELETE", f"/channels/{_q(name)}", auth=True)["data"]["notificationsRemoved"]
 
     def channel_stats(self, name: str) -> Dict[str, Any]:
         return self._request("GET", f"/channels/{_q(name)}/stats", auth=True)["data"]
+
+    def session(self) -> Dict[str, Any]:
+        """Describes the key in use: its scopes and channel patterns, or admin=True."""
+        return self._request("GET", "/auth/session", auth=True)["data"]
+
+    # ─── API keys (master API key only) ───────────────────────────────────────
+
+    def create_key(
+        self,
+        name: str,
+        scopes: Iterable[Scope],
+        channels: Iterable[str],
+        expires_in_days: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Creates a scoped key and returns {"key": {...}, "token": "nmk_…"}. The token is shown only once.
+
+        `channels` holds exact names, prefixes ending in "*" (e.g. "user-*"), or "*" for every channel.
+        """
+        body: Dict[str, Any] = {"name": name, "scopes": list(scopes), "channels": list(channels)}
+        if expires_in_days is not None:
+            body["expiresInDays"] = expires_in_days
+        return self._request("POST", "/keys", body, auth=True)["data"]
+
+    def list_keys(self) -> List[Dict[str, Any]]:
+        return self._request("GET", "/keys", auth=True)["data"]
+
+    def revoke_key(self, key_id: str) -> Dict[str, Any]:
+        """Revokes a key at once."""
+        return self._request("DELETE", f"/keys/{_q(key_id)}", auth=True)["data"]
 
     # ─── Transport ────────────────────────────────────────────────────────────
 
@@ -362,9 +405,9 @@ class NotificationClient:
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         headers = {"Accept": "application/json", "User-Agent": self._user_agent}
-        if auth:
-            if not self._api_key:
-                raise NotificationAPIError("UNAUTHORIZED", "This method needs api_key in the client")
+        if auth and not self._api_key:
+            raise NotificationAPIError("UNAUTHORIZED", "This method needs api_key in the client")
+        if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         data = None
         if body is not None:
@@ -499,8 +542,11 @@ class FeedSync:
     def _apply(self, page: FeedResult) -> None:
         if page.reset or self._cursor is None:
             self._items.clear()
-        for c in page.cleared:
-            for nid in [nid for nid, n in self._items.items() if n.channel == c["channel"]]:
+        # Cleared channels (any reason, including access_revoked) and channels the key can no
+        # longer read (listed in missing) lose their local notifications.
+        gone = {c["channel"] for c in page.cleared} | set(page.missing)
+        if gone:
+            for nid in [nid for nid, n in self._items.items() if n.channel in gone]:
                 del self._items[nid]
         for d in page.deleted:
             self._items.pop(d["id"], None)

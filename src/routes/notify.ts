@@ -1,11 +1,11 @@
 import { Hono } from 'hono';
 import { hub, type AppContext, type AppEnv } from '../context';
-import { requireAuth } from '../lib/auth';
+import { assertScope, requireAuth } from '../lib/auth';
 import { canonicalJson, sha256Hex } from '../lib/crypto';
 import { ApiError, ok, readJson, validationError } from '../lib/http';
 import { prepareBody } from '../lib/sanitize';
 import { broadcastSchema, idempotencyKeySchema, notifySchema } from '../lib/schemas';
-import type { JsonObject, NotificationContent, PublishRequest } from '../types';
+import { channelMatches, type JsonObject, type NotificationContent, type PublishRequest } from '../types';
 
 export const notifyRoutes = new Hono<AppEnv>();
 
@@ -66,28 +66,33 @@ async function publish(c: AppContext, route: string, channels: string[], input: 
   return result;
 }
 
-notifyRoutes.post('/notify', requireAuth, async (c) => {
+notifyRoutes.post('/notify', requireAuth('publish'), async (c) => {
   const json = await readJson(c);
   const parsed = notifySchema.safeParse(json);
   if (!parsed.success) throw validationError(parsed.error);
   const { channel, ...input } = parsed.data;
+  assertScope(c.get('principal'), 'publish', channel);
 
   const result = await publish(c, 'notify', [channel], input, json);
   return ok(c, result.notifications[0], result.replayed ? 200 : 201);
 });
 
-notifyRoutes.post('/broadcast', requireAuth, async (c) => {
+notifyRoutes.post('/broadcast', requireAuth('publish'), async (c) => {
   const json = await readJson(c);
   const parsed = broadcastSchema.safeParse(json);
   if (!parsed.success) throw validationError(parsed.error);
   const { channels, all, ...input } = parsed.data;
+  const principal = c.get('principal');
 
   let targets: string[];
   if (all) {
+    // "all" means every existing channel this caller may publish to.
     targets = (await hub(c.env).listChannels()).map((ch) => ch.name);
+    if (principal.kind === 'key') targets = targets.filter((name) => channelMatches(name, principal.channels));
     if (targets.length === 0) return ok(c, { sent: 0, channels: [], notifications: [] });
   } else {
     targets = [...new Set(channels ?? [])];
+    for (const name of targets) assertScope(principal, 'publish', name);
   }
 
   const result = await publish(c, 'broadcast', targets, input, json);
