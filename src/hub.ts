@@ -1,0 +1,695 @@
+import { DurableObject } from 'cloudflare:workers';
+import type {
+  ChannelWithStats,
+  JsonObject,
+  ClearReason,
+  FeedResult,
+  ListQuery,
+  ListResult,
+  LoginResult,
+  Notification,
+  NotificationPatch,
+  NotificationType,
+  PublishRequest,
+  PublishResult,
+  RemovalReason,
+} from './types';
+
+/** Expired rows are purged in batches at most this often (keeps alarm count low). */
+const PURGE_GAP_MS = 5 * 60_000;
+/** Housekeeping (sessions, tombstones, idempotency keys) runs at least this often while there is data. */
+const HOUSEKEEPING_INTERVAL_MS = 6 * 60 * 60_000;
+const PURGE_BATCH = 1000;
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
+const LOGIN_WINDOW_MS = 15 * 60_000;
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_LOCK_MS = 15 * 60_000;
+/** Tombstones are kept this long, so feed clients that were offline can still learn about removals. */
+const DEFAULT_TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60_000;
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', 0), ('tombstone_floor', 0);
+
+CREATE TABLE IF NOT EXISTS channels (
+  name TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  total_sent INTEGER NOT NULL DEFAULT 0,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  last_activity_at INTEGER,
+  n_info INTEGER NOT NULL DEFAULT 0,
+  n_success INTEGER NOT NULL DEFAULT 0,
+  n_warning INTEGER NOT NULL DEFAULT 0,
+  n_error INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY,
+  channel TEXT NOT NULL,
+  type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  body_text TEXT NOT NULL,
+  url TEXT,
+  data TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notif_by_channel_time ON notifications (channel, created_at);
+CREATE INDEX IF NOT EXISTS notif_by_channel_type_time ON notifications (channel, type, created_at);
+CREATE INDEX IF NOT EXISTS notif_by_channel_seq ON notifications (channel, seq);
+CREATE INDEX IF NOT EXISTS notif_by_expiry ON notifications (expires_at);
+
+CREATE TABLE IF NOT EXISTS tombstones (
+  seq INTEGER PRIMARY KEY,
+  channel TEXT NOT NULL,
+  notification_id TEXT,
+  reason TEXT NOT NULL,
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tomb_by_channel_seq ON tombstones (channel, seq);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS login_attempts (
+  ip TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL,
+  window_start INTEGER NOT NULL,
+  locked_until INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS idempotency (
+  key TEXT PRIMARY KEY,
+  fingerprint TEXT NOT NULL,
+  response TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS notif_count_insert AFTER INSERT ON notifications BEGIN
+  UPDATE channels SET
+    n_info = n_info + (NEW.type = 'info'),
+    n_success = n_success + (NEW.type = 'success'),
+    n_warning = n_warning + (NEW.type = 'warning'),
+    n_error = n_error + (NEW.type = 'error')
+  WHERE name = NEW.channel;
+END;
+
+CREATE TRIGGER IF NOT EXISTS notif_count_delete AFTER DELETE ON notifications BEGIN
+  UPDATE channels SET
+    n_info = n_info - (OLD.type = 'info'),
+    n_success = n_success - (OLD.type = 'success'),
+    n_warning = n_warning - (OLD.type = 'warning'),
+    n_error = n_error - (OLD.type = 'error')
+  WHERE name = OLD.channel;
+END;
+
+CREATE TRIGGER IF NOT EXISTS notif_count_retype AFTER UPDATE OF type ON notifications
+WHEN OLD.type <> NEW.type BEGIN
+  UPDATE channels SET
+    n_info = n_info - (OLD.type = 'info') + (NEW.type = 'info'),
+    n_success = n_success - (OLD.type = 'success') + (NEW.type = 'success'),
+    n_warning = n_warning - (OLD.type = 'warning') + (NEW.type = 'warning'),
+    n_error = n_error - (OLD.type = 'error') + (NEW.type = 'error')
+  WHERE name = NEW.channel;
+END;
+`;
+
+type Row = Record<string, SqlStorageValue>;
+
+interface NotificationRow extends Row {
+  id: string;
+  channel: string;
+  type: string;
+  title: string;
+  body: string;
+  body_text: string;
+  url: string | null;
+  data: string | null;
+  created_at: number;
+  updated_at: number;
+  expires_at: number;
+  seq: number;
+}
+
+interface ChannelRow extends Row {
+  name: string;
+  created_at: number;
+  total_sent: number;
+  last_seq: number;
+  last_activity_at: number | null;
+  n_info: number;
+  n_success: number;
+  n_warning: number;
+  n_error: number;
+}
+
+function toNotification(r: NotificationRow): Notification {
+  const n: Notification = {
+    id: r.id,
+    channel: r.channel,
+    title: r.title,
+    body: r.body,
+    bodyText: r.body_text,
+    type: r.type as NotificationType,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    expiresAt: r.expires_at,
+  };
+  if (r.url !== null) n.url = r.url;
+  if (r.data !== null) n.data = JSON.parse(r.data) as JsonObject;
+  return n;
+}
+
+function toChannel(r: ChannelRow): ChannelWithStats {
+  const byType = { info: r.n_info, success: r.n_success, warning: r.n_warning, error: r.n_error };
+  return {
+    name: r.name,
+    createdAt: r.created_at,
+    totalSent: r.total_sent,
+    lastActivityAt: r.last_activity_at,
+    stats: { total: r.n_info + r.n_success + r.n_warning + r.n_error, byType },
+  };
+}
+
+function placeholders(n: number): string {
+  return new Array(n).fill('?').join(', ');
+}
+
+/**
+ * Single source of truth for channels, notifications, sessions and login throttling.
+ * One instance ("main") serves the whole deployment; SQLite gives strong consistency,
+ * atomic counters and indexed queries.
+ */
+export class NotificationHub extends DurableObject<Env> {
+  private readonly sql: SqlStorage;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    ctx.blockConcurrencyWhile(async () => {
+      this.sql.exec(SCHEMA);
+    });
+  }
+
+  // ─── Helpers ────────────────────────────────────────────────────────────────
+
+  private all<T extends Row>(query: string, ...params: unknown[]): T[] {
+    return this.sql.exec<T>(query, ...params).toArray();
+  }
+
+  private first<T extends Row>(query: string, ...params: unknown[]): T | null {
+    const rows = this.sql.exec<T>(query, ...params).toArray();
+    return rows[0] ?? null;
+  }
+
+  private nextSeq(): number {
+    const row = this.first<{ value: number }>("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value");
+    return row!.value;
+  }
+
+  private metaNumber(key: string): number {
+    return (this.first<{ value: number }>('SELECT value FROM meta WHERE key = ?', key)?.value ?? 0) as number;
+  }
+
+  private channelRow(name: string): ChannelRow | null {
+    return this.first<ChannelRow>('SELECT * FROM channels WHERE name = ?', name);
+  }
+
+  private countInChannel(name: string): number {
+    return this.first<{ n: number }>('SELECT COUNT(*) AS n FROM notifications WHERE channel = ?', name)?.n ?? 0;
+  }
+
+  private ensureChannel(name: string, now: number): boolean {
+    if (this.first('SELECT 1 AS x FROM channels WHERE name = ?', name)) return false;
+    this.sql.exec('INSERT INTO channels (name, created_at) VALUES (?, ?)', name, now);
+    return true;
+  }
+
+  private touchChannel(name: string, seq: number, now: number): void {
+    this.sql.exec('UPDATE channels SET last_seq = ?, last_activity_at = ? WHERE name = ?', seq, now, name);
+  }
+
+  private tombstone(channel: string, id: string | null, reason: RemovalReason | ClearReason, now: number): number {
+    const seq = this.nextSeq();
+    this.sql.exec(
+      'INSERT INTO tombstones (seq, channel, notification_id, reason, at) VALUES (?, ?, ?, ?, ?)',
+      seq,
+      channel,
+      id,
+      reason,
+      now,
+    );
+    return seq;
+  }
+
+  private removeRows(rows: { id: string; channel: string }[], reason: RemovalReason, now: number): void {
+    const lastSeqByChannel = new Map<string, number>();
+    for (const r of rows) {
+      this.sql.exec('DELETE FROM notifications WHERE id = ?', r.id);
+      lastSeqByChannel.set(r.channel, this.tombstone(r.channel, r.id, reason, now));
+    }
+    for (const [channel, seq] of lastSeqByChannel) {
+      this.sql.exec('UPDATE channels SET last_seq = ? WHERE name = ?', seq, channel);
+    }
+  }
+
+  private evictOverflow(channel: string, maxPerChannel: number, now: number): void {
+    const row = this.channelRow(channel);
+    if (!row) return;
+    const count = row.n_info + row.n_success + row.n_warning + row.n_error;
+    const excess = count - maxPerChannel;
+    if (excess <= 0) return;
+    const victims = this.all<{ id: string; channel: string }>(
+      'SELECT id, channel FROM notifications WHERE channel = ? ORDER BY created_at ASC, rowid ASC LIMIT ?',
+      channel,
+      excess,
+    );
+    this.removeRows(victims, 'evicted', now);
+  }
+
+  private async scheduleAlarm(): Promise<void> {
+    const now = Date.now();
+    const nextExpiry = this.first<{ t: number | null }>('SELECT MIN(expires_at) AS t FROM notifications')?.t ?? null;
+    const housekeeping =
+      this.first<{ n: number }>(
+        `SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM sessions LIMIT 1))
+              + (SELECT COUNT(*) FROM (SELECT 1 FROM tombstones LIMIT 1))
+              + (SELECT COUNT(*) FROM (SELECT 1 FROM idempotency LIMIT 1))
+              + (SELECT COUNT(*) FROM (SELECT 1 FROM login_attempts LIMIT 1)) AS n`,
+      )?.n ?? 0;
+
+    let when: number | null = nextExpiry;
+    if (housekeeping > 0) when = Math.min(when ?? Infinity, now + HOUSEKEEPING_INTERVAL_MS);
+    if (when === null) return;
+    when = Math.max(when, now + PURGE_GAP_MS);
+
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > when) await this.ctx.storage.setAlarm(when);
+  }
+
+  // ─── Channels ───────────────────────────────────────────────────────────────
+
+  async createChannel(name: string): Promise<{ channel: ChannelWithStats; created: boolean }> {
+    const created = this.ensureChannel(name, Date.now());
+    return { channel: toChannel(this.channelRow(name)!), created };
+  }
+
+  async listChannels(): Promise<ChannelWithStats[]> {
+    return this.all<ChannelRow>('SELECT * FROM channels ORDER BY name').map(toChannel);
+  }
+
+  async getChannel(name: string): Promise<ChannelWithStats | null> {
+    const row = this.channelRow(name);
+    return row ? toChannel(row) : null;
+  }
+
+  async clearChannel(name: string): Promise<number | null> {
+    return this.ctx.storage.transactionSync(() => {
+      if (!this.channelRow(name)) return null;
+      const now = Date.now();
+      const removed = this.countInChannel(name);
+      this.sql.exec('DELETE FROM notifications WHERE channel = ?', name);
+      const seq = this.tombstone(name, null, 'cleared', now);
+      this.touchChannel(name, seq, now);
+      return removed;
+    });
+  }
+
+  async deleteChannel(name: string): Promise<number | null> {
+    return this.ctx.storage.transactionSync(() => {
+      if (!this.channelRow(name)) return null;
+      const now = Date.now();
+      const removed = this.countInChannel(name);
+      this.sql.exec('DELETE FROM notifications WHERE channel = ?', name);
+      this.sql.exec('DELETE FROM channels WHERE name = ?', name);
+      this.tombstone(name, null, 'channel_deleted', now);
+      return removed;
+    });
+  }
+
+  // ─── Notifications ──────────────────────────────────────────────────────────
+
+  async publish(req: PublishRequest): Promise<PublishResult> {
+    const result = this.ctx.storage.transactionSync((): PublishResult => {
+      const now = Date.now();
+
+      if (req.idempotency) {
+        const prior = this.first<{ fingerprint: string; response: string; created_at: number }>(
+          'SELECT fingerprint, response, created_at FROM idempotency WHERE key = ?',
+          req.idempotency.key,
+        );
+        if (prior && now - prior.created_at < IDEMPOTENCY_TTL_MS) {
+          if (prior.fingerprint !== req.idempotency.fingerprint) return { ok: false, code: 'IDEMPOTENCY_CONFLICT' };
+          return { ok: true, notifications: JSON.parse(prior.response) as Notification[], replayed: true };
+        }
+      }
+
+      const { content } = req;
+      const dataJson = content.data === undefined ? null : JSON.stringify(content.data);
+      const expiresAt = now + req.ttlSeconds * 1000;
+      const created: Notification[] = [];
+
+      for (const channel of req.channels) {
+        this.ensureChannel(channel, now);
+        const seq = this.nextSeq();
+        const id = crypto.randomUUID();
+        this.sql.exec(
+          `INSERT INTO notifications
+             (id, channel, type, title, body, body_text, url, data, created_at, updated_at, expires_at, seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id,
+          channel,
+          content.type,
+          content.title,
+          content.body,
+          content.bodyText,
+          content.url ?? null,
+          dataJson,
+          now,
+          now,
+          expiresAt,
+          seq,
+        );
+        this.sql.exec(
+          'UPDATE channels SET total_sent = total_sent + 1, last_seq = ?, last_activity_at = ? WHERE name = ?',
+          seq,
+          now,
+          channel,
+        );
+        this.evictOverflow(channel, req.maxPerChannel, now);
+
+        const n: Notification = {
+          id,
+          channel,
+          title: content.title,
+          body: content.body,
+          bodyText: content.bodyText,
+          type: content.type,
+          createdAt: now,
+          updatedAt: now,
+          expiresAt,
+        };
+        if (content.url !== undefined) n.url = content.url;
+        if (content.data !== undefined) n.data = content.data;
+        created.push(n);
+      }
+
+      if (req.idempotency) {
+        this.sql.exec(
+          `INSERT INTO idempotency (key, fingerprint, response, created_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT (key) DO UPDATE SET fingerprint = excluded.fingerprint,
+             response = excluded.response, created_at = excluded.created_at`,
+          req.idempotency.key,
+          req.idempotency.fingerprint,
+          JSON.stringify(created),
+          now,
+        );
+      }
+
+      return { ok: true, notifications: created, replayed: false };
+    });
+
+    if (result.ok && !result.replayed) await this.scheduleAlarm();
+    return result;
+  }
+
+  async getNotification(channel: string, id: string): Promise<Notification | null> {
+    const row = this.first<NotificationRow>(
+      'SELECT * FROM notifications WHERE id = ? AND channel = ? AND expires_at > ?',
+      id,
+      channel,
+      Date.now(),
+    );
+    return row ? toNotification(row) : null;
+  }
+
+  /** Returns null when the channel does not exist. */
+  async listNotifications(channel: string, q: ListQuery): Promise<ListResult | null> {
+    if (!this.channelRow(channel)) return null;
+
+    const desc = q.order === 'desc';
+    const params: unknown[] = [channel, Date.now()];
+    let where = 'channel = ? AND expires_at > ?';
+    if (q.type) {
+      where += ' AND type = ?';
+      params.push(q.type);
+    }
+    if (q.after) {
+      where += desc
+        ? ' AND (created_at < ? OR (created_at = ? AND rowid < ?))'
+        : ' AND (created_at > ? OR (created_at = ? AND rowid > ?))';
+      params.push(q.after.createdAt, q.after.createdAt, q.after.rowid);
+    }
+    const dir = desc ? 'DESC' : 'ASC';
+    params.push(q.limit + 1);
+
+    const rows = this.all<NotificationRow & { rid: number }>(
+      `SELECT rowid AS rid, * FROM notifications WHERE ${where} ORDER BY created_at ${dir}, rowid ${dir} LIMIT ?`,
+      ...params,
+    );
+    const hasMore = rows.length > q.limit;
+    const page = rows.slice(0, q.limit);
+    const last = page[page.length - 1];
+    return {
+      items: page.map(toNotification),
+      hasMore,
+      next: hasMore && last ? { createdAt: last.created_at, rowid: last.rid } : undefined,
+    };
+  }
+
+  async updateNotification(channel: string, id: string, patch: NotificationPatch): Promise<Notification | null> {
+    return this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      const row = this.first<NotificationRow>(
+        'SELECT * FROM notifications WHERE id = ? AND channel = ? AND expires_at > ?',
+        id,
+        channel,
+        now,
+      );
+      if (!row) return null;
+
+      const next: NotificationRow = { ...row };
+      if (patch.title !== undefined) next.title = patch.title;
+      if (patch.body !== undefined) next.body = patch.body;
+      if (patch.bodyText !== undefined) next.body_text = patch.bodyText;
+      if (patch.type !== undefined) next.type = patch.type;
+      if (patch.url !== undefined) next.url = patch.url;
+      if (patch.data !== undefined) next.data = patch.data === null ? null : JSON.stringify(patch.data);
+      next.seq = this.nextSeq();
+      next.updated_at = now;
+
+      this.sql.exec(
+        `UPDATE notifications SET title = ?, body = ?, body_text = ?, type = ?, url = ?, data = ?,
+           updated_at = ?, seq = ? WHERE id = ?`,
+        next.title,
+        next.body,
+        next.body_text,
+        next.type,
+        next.url,
+        next.data,
+        next.updated_at,
+        next.seq,
+        id,
+      );
+      this.touchChannel(channel, next.seq, now);
+      return toNotification(next);
+    });
+  }
+
+  async deleteNotification(channel: string, id: string): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.first<{ id: string; channel: string }>(
+        'SELECT id, channel FROM notifications WHERE id = ? AND channel = ?',
+        id,
+        channel,
+      );
+      if (!row) return false;
+      this.removeRows([row], 'deleted', Date.now());
+      return true;
+    });
+  }
+
+  // ─── Feed (incremental sync for polling clients) ────────────────────────────
+
+  async feed(channels: string[], since: number | null, limit: number): Promise<FeedResult> {
+    const now = Date.now();
+    const head = this.metaNumber('seq');
+    const existing = this.all<{ name: string; last_seq: number }>(
+      `SELECT name, last_seq FROM channels WHERE name IN (${placeholders(channels.length)})`,
+      ...channels,
+    );
+    const existingNames = new Set(existing.map((r) => r.name));
+    const missing = channels.filter((c) => !existingNames.has(c));
+    const empty = { deleted: [], cleared: [], missing };
+
+    const snapshot = (reset: boolean): FeedResult => {
+      const rows = this.all<NotificationRow>(
+        `SELECT * FROM notifications WHERE channel IN (${placeholders(channels.length)}) AND expires_at > ?
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+        ...channels,
+        now,
+        limit,
+      );
+      return { ...empty, items: rows.map(toNotification), cursor: head, hasMore: false, reset };
+    };
+
+    if (since === null) return snapshot(false);
+    if (since > head || since < this.metaNumber('tombstone_floor')) return snapshot(true);
+
+    // Fast path: nothing changed in any requested channel since the cursor.
+    if (missing.length === 0 && existing.every((r) => r.last_seq <= since)) {
+      return { ...empty, items: [], cursor: head, hasMore: false, reset: false };
+    }
+
+    const inList = placeholders(channels.length);
+    const changed = this.all<NotificationRow>(
+      `SELECT * FROM notifications WHERE channel IN (${inList}) AND seq > ? AND expires_at > ?
+       ORDER BY seq ASC LIMIT ?`,
+      ...channels,
+      since,
+      now,
+      limit + 1,
+    );
+    const removed = this.all<{ seq: number; channel: string; notification_id: string | null; reason: string }>(
+      `SELECT seq, channel, notification_id, reason FROM tombstones WHERE channel IN (${inList}) AND seq > ?
+       ORDER BY seq ASC LIMIT ?`,
+      ...channels,
+      since,
+      limit + 1,
+    );
+
+    type Change = { seq: number; row?: NotificationRow; tomb?: (typeof removed)[number] };
+    const merged: Change[] = [
+      ...changed.map((row) => ({ seq: row.seq, row })),
+      ...removed.map((tomb) => ({ seq: tomb.seq, tomb })),
+    ].sort((a, b) => a.seq - b.seq);
+
+    const hasMore = merged.length > limit;
+    const window = merged.slice(0, limit);
+    const result: FeedResult = {
+      ...empty,
+      deleted: [],
+      cleared: [],
+      items: [],
+      cursor: hasMore ? window[window.length - 1]!.seq : head,
+      hasMore,
+      reset: false,
+    };
+    for (const change of window) {
+      if (change.row) result.items.push(toNotification(change.row));
+      else if (change.tomb?.notification_id) {
+        result.deleted.push({
+          channel: change.tomb.channel,
+          id: change.tomb.notification_id,
+          reason: change.tomb.reason as RemovalReason,
+        });
+      } else if (change.tomb) {
+        result.cleared.push({ channel: change.tomb.channel, reason: change.tomb.reason as ClearReason });
+      }
+    }
+    result.items.sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1));
+    return result;
+  }
+
+  // ─── Sessions & login throttling ────────────────────────────────────────────
+
+  async login(ip: string, credentialsValid: boolean, tokenHash: string, ttlSeconds: number): Promise<LoginResult> {
+    const result = this.ctx.storage.transactionSync((): LoginResult => {
+      const now = Date.now();
+      const row = this.first<{ failures: number; window_start: number; locked_until: number }>(
+        'SELECT failures, window_start, locked_until FROM login_attempts WHERE ip = ?',
+        ip,
+      );
+      if (row && row.locked_until > now) {
+        return { status: 'locked', retryAfterSeconds: Math.ceil((row.locked_until - now) / 1000) };
+      }
+
+      if (credentialsValid) {
+        this.sql.exec('DELETE FROM login_attempts WHERE ip = ?', ip);
+        const expiresAt = now + ttlSeconds * 1000;
+        this.sql.exec(
+          'INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)',
+          tokenHash,
+          now,
+          expiresAt,
+        );
+        return { status: 'ok', expiresAt };
+      }
+
+      const fresh = !row || now - row.window_start > LOGIN_WINDOW_MS;
+      const failures = fresh ? 1 : row.failures + 1;
+      const windowStart = fresh ? now : row.window_start;
+      const lockedUntil = failures >= LOGIN_MAX_FAILURES ? now + LOGIN_LOCK_MS : 0;
+      this.sql.exec(
+        `INSERT INTO login_attempts (ip, failures, window_start, locked_until) VALUES (?, ?, ?, ?)
+         ON CONFLICT (ip) DO UPDATE SET failures = excluded.failures,
+           window_start = excluded.window_start, locked_until = excluded.locked_until`,
+        ip,
+        failures,
+        windowStart,
+        lockedUntil,
+      );
+      if (lockedUntil) return { status: 'locked', retryAfterSeconds: Math.ceil(LOGIN_LOCK_MS / 1000) };
+      return { status: 'invalid', attemptsLeft: LOGIN_MAX_FAILURES - failures };
+    });
+    await this.scheduleAlarm();
+    return result;
+  }
+
+  async validateSession(tokenHash: string): Promise<number | null> {
+    const row = this.first<{ expires_at: number }>(
+      'SELECT expires_at FROM sessions WHERE token_hash = ? AND expires_at > ?',
+      tokenHash,
+      Date.now(),
+    );
+    return row?.expires_at ?? null;
+  }
+
+  async revokeSession(tokenHash: string): Promise<void> {
+    this.sql.exec('DELETE FROM sessions WHERE token_hash = ?', tokenHash);
+  }
+
+  // ─── Housekeeping ───────────────────────────────────────────────────────────
+
+  override async alarm(): Promise<void> {
+    this.purge(Date.now());
+    await this.scheduleAlarm();
+  }
+
+  /** Removes expired data. Public so tests can drive it deterministically. */
+  purge(now: number): { expired: number } {
+    return this.ctx.storage.transactionSync(() => {
+      const expired = this.all<{ id: string; channel: string }>(
+        'SELECT id, channel FROM notifications WHERE expires_at <= ? ORDER BY expires_at LIMIT ?',
+        now,
+        PURGE_BATCH,
+      );
+      this.removeRows(expired, 'expired', now);
+
+      const retention = Math.max(DEFAULT_TOMBSTONE_RETENTION_MS, (parseInt(this.env.MAX_TTL_SECONDS, 10) || 0) * 1000);
+      const floor = this.first<{ s: number | null }>(
+        'SELECT MAX(seq) AS s FROM tombstones WHERE at < ?',
+        now - retention,
+      )?.s;
+      if (floor) {
+        this.sql.exec('DELETE FROM tombstones WHERE seq <= ?', floor);
+        this.sql.exec("UPDATE meta SET value = ? WHERE key = 'tombstone_floor'", floor);
+      }
+
+      this.sql.exec('DELETE FROM sessions WHERE expires_at <= ?', now);
+      this.sql.exec('DELETE FROM idempotency WHERE created_at <= ?', now - IDEMPOTENCY_TTL_MS);
+      this.sql.exec(
+        'DELETE FROM login_attempts WHERE locked_until <= ? AND window_start <= ?',
+        now,
+        now - LOGIN_WINDOW_MS,
+      );
+      return { expired: expired.length };
+    });
+  }
+}

@@ -1,32 +1,66 @@
 import { Hono } from 'hono';
-import type { Env } from '../types';
-import { success, error } from '../lib/response';
+import { uiLoginEnabled } from '../config';
+import { hub, type AppEnv } from '../context';
+import { forgetSession, requireAuth } from '../lib/auth';
+import { newSessionToken, safeEqual, sha256Hex } from '../lib/crypto';
+import { ApiError, clientIp, ok, readJson, validationError } from '../lib/http';
+import { loginSchema } from '../lib/schemas';
 
-export const authRouter = new Hono<{ Bindings: Env }>();
+export const authRoutes = new Hono<AppEnv>();
 
-authRouter.post('/auth/login', async (c) => {
-  let body: unknown;
-  try {
-    body = await c.req.json();
-  } catch {
-    return error(c, 400, 'INVALID_BODY', 'Request body must be valid JSON');
+authRoutes.post('/auth/login', async (c) => {
+  const cfg = c.get('cfg');
+  if (!uiLoginEnabled(cfg)) {
+    throw new ApiError(
+      503,
+      'NOT_CONFIGURED',
+      'Panel login is disabled: set UI_USERNAME and a UI_PASSWORD secret of at least 8 characters',
+    );
   }
 
-  if (
-    typeof body !== 'object' ||
-    body === null ||
-    typeof (body as Record<string, unknown>).username !== 'string' ||
-    typeof (body as Record<string, unknown>).password !== 'string'
-  ) {
-    return error(c, 400, 'INVALID_BODY', 'username and password are required');
+  const parsed = loginSchema.safeParse(await readJson(c));
+  if (!parsed.success) throw validationError(parsed.error);
+
+  // Compare both fields every time so timing does not reveal which one was wrong.
+  const [userOk, passOk] = await Promise.all([
+    safeEqual(parsed.data.username, cfg.uiUsername),
+    safeEqual(parsed.data.password, cfg.uiPassword),
+  ]);
+
+  const token = newSessionToken();
+  const result = await hub(c.env).login(clientIp(c), userOk && passOk, await sha256Hex(token), cfg.sessionTtlSeconds);
+
+  if (result.status === 'locked') {
+    throw new ApiError(
+      429,
+      'RATE_LIMITED',
+      `Too many failed logins. Try again in ${result.retryAfterSeconds} seconds`,
+      undefined,
+      {
+        'Retry-After': String(result.retryAfterSeconds),
+      },
+    );
   }
-
-  const { username, password } = body as { username: string; password: string };
-
-  if (username !== c.env.UI_USERNAME || password !== c.env.UI_PASSWORD) {
-    return error(c, 401, 'UNAUTHORIZED', 'Invalid credentials');
+  if (result.status === 'invalid') {
+    throw new ApiError(
+      401,
+      'UNAUTHORIZED',
+      `Invalid credentials (${result.attemptsLeft} attempts left before a temporary lock)`,
+    );
   }
+  return ok(c, { token, expiresAt: result.expiresAt });
+});
 
-  const token = btoa(`${username}:${password}`);
-  return success(c, { token });
+authRoutes.post('/auth/logout', requireAuth, async (c) => {
+  const auth = c.get('auth');
+  if (auth.via === 'session' && auth.tokenHash) {
+    await hub(c.env).revokeSession(auth.tokenHash);
+    forgetSession(auth.tokenHash);
+  }
+  return ok(c, { loggedOut: auth.via === 'session' });
+});
+
+authRoutes.get('/auth/session', requireAuth, (c) => {
+  const auth = c.get('auth');
+  return ok(c, { via: auth.via, expiresAt: auth.expiresAt });
 });

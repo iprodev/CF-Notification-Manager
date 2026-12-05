@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Notification Manager</title>
+  <meta name="description" content="Self-hosted notification API on Cloudflare Workers." />
+  <link rel="alternate" type="text/plain" href="/llms.txt" title="LLM-friendly index" />
+  <style>
+    :root { color-scheme: light dark; --fg: #111827; --muted: #6b7280; --bg: #f9fafb; --card: #fff; --line: #e5e7eb; --accent: #4f46e5; }
+    @media (prefers-color-scheme: dark) { :root { --fg: #f3f4f6; --muted: #9ca3af; --bg: #111827; --card: #1f2937; --line: #374151; --accent: #818cf8; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg); }
+    main { max-width: 760px; margin: 0 auto; padding: 56px 20px; }
+    .logo { width: 44px; height: 44px; border-radius: 12px; background: var(--accent); color: #fff; display: grid; place-items: center; font-weight: 700; font-size: 20px; }
+    h1 { margin: 20px 0 8px; font-size: 28px; letter-spacing: -0.02em; }
+    p.lead { margin: 0 0 32px; color: var(--muted); }
+    .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+    a.card { display: block; padding: 18px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); color: inherit; text-decoration: none; }
+    a.card:hover { border-color: var(--accent); }
+    a.card strong { display: block; margin-bottom: 4px; }
+    a.card span { color: var(--muted); font-size: 14px; }
+    footer { margin-top: 40px; color: var(--muted); font-size: 13px; }
+    footer a { color: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="logo" aria-hidden="true">N</div>
+    <h1>Notification Manager</h1>
+    <p class="lead">A self-hosted notification API on Cloudflare Workers. Publish to channels with an API key; apps, sites and agents read them with efficient incremental sync.</p>
+    <div class="grid">
+      <a class="card" href="/docs/"><strong>Documentation →</strong><span>Quick start, efficient polling, full API reference.</span></a>
+      <a class="card" href="/admin/"><strong>Admin panel →</strong><span>Manage channels and send notifications.</span></a>
+      <a class="card" href="/openapi.json"><strong>OpenAPI 3.1 →</strong><span>Machine-readable spec for tools and code generators.</span></a>
+      <a class="card" href="/llms.txt"><strong>llms.txt →</strong><span>Compact guide for AI agents.</span></a>
+    </div>
+    <footer>Open source · <a href="https://github.com/iprodev/CF-Notification-Manager">GitHub</a> · MIT License</footer>
+  </main>
+</body>
+</html>

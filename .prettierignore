@@ -1,0 +1,9 @@
+node_modules
+public/vendor
+public/docs/index.html
+public/llms*.txt
+public/openapi.json
+public/admin/admin.css
+worker-configuration.d.ts
+sdk
+*.md

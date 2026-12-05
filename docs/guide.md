@@ -1,0 +1,439 @@
+# Notification Manager API
+
+A self-hosted notification service that runs on Cloudflare Workers. You publish notifications to **channels** with an API key. Websites, apps, WordPress plugins, scripts and AI agents read those channels without credentials and keep in sync with a single efficient request.
+
+- **Base URL:** `{BASE_URL}` — every path below is relative to it.
+- **Machine-readable:** [`/openapi.json`](/openapi.json) (OpenAPI 3.1), [`/llms.txt`](/llms.txt) and [`/llms-full.txt`](/llms-full.txt).
+- **Admin panel:** [`/admin/`](/admin/)
+
+## Concepts
+
+| Term | Meaning |
+|------|---------|
+| Channel | A named stream of notifications, for example `my-shop` or `server-alerts`. Names use lowercase letters, digits and hyphens (1–64 characters). A channel is created automatically the first time you send to it. |
+| Notification | A message with a `title`, an HTML `body`, a plain-text `bodyText`, a `type` (`info`, `success`, `warning`, `error`), an optional `url` and an optional JSON `data` object. |
+| TTL | Every notification expires. The default is 7 days; the minimum is 60 seconds; the maximum is 30 days (configurable). Expired notifications disappear from all responses. |
+| Feed cursor | A number returned by `GET /feed`. Send it back as `since` to receive only what changed. |
+
+**Who can do what:** reading a channel is public. Everything that changes data needs `Authorization: Bearer <token>`.
+
+> Channels are publicly readable by anyone who knows the name. Use a long, hard-to-guess channel name (for example `orders-7f3k9q2m`) for anything that should not be public, and never put secrets in a notification.
+
+## Quick start
+
+**1. Send a notification** (needs your API key):
+
+```bash
+curl -X POST {BASE_URL}/notify \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"channel": "my-shop", "title": "New order", "body": "Order #1042 was placed", "type": "success"}'
+```
+
+**2. Read it** (no key needed):
+
+```bash
+curl "{BASE_URL}/feed?channels=my-shop"
+```
+
+**3. Keep in sync** by sending back `meta.cursor` as `since`, no more often than `meta.pollAfter` seconds:
+
+```bash
+curl "{BASE_URL}/feed?channels=my-shop&since=42"
+```
+
+That is all most clients need. The rest of this page explains each part in detail.
+
+## Authentication
+
+Send a token in the `Authorization` header: `Authorization: Bearer <token>`. Two kinds of token work:
+
+- **API key** — the `API_KEY` secret of the deployment (at least 8 characters). Use it for servers, scripts, CI jobs and agents that publish notifications. It never expires; rotate it with `wrangler secret put API_KEY`.
+- **Session token** — returned by `POST /auth/login` with the panel username and password. It starts with `nms_`, expires after 12 hours by default and can be revoked with `POST /auth/logout`. The admin panel uses this.
+
+```bash
+curl -X POST {BASE_URL}/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username": "admin", "password": "your-password"}'
+# → {"success":true,"data":{"token":"nms_…","expiresAt":1767225600000}}
+```
+
+Login is protected against guessing: after 5 wrong attempts from one IP address within 15 minutes, that address is locked for 15 minutes and gets `429` with a `Retry-After` header. If `UI_PASSWORD` is missing or shorter than 8 characters, login is disabled and returns `503 NOT_CONFIGURED`.
+
+## Sending notifications
+
+### POST /notify — one channel
+
+```json
+{
+  "channel": "my-shop",
+  "title": "New order",
+  "body": "<p>Order <b>#1042</b> was placed</p>",
+  "type": "success",
+  "url": "https://shop.example.com/admin/orders/1042",
+  "data": { "orderId": 1042, "total": 49.9 },
+  "ttl": 86400
+}
+```
+
+| Field | Required | Rules |
+|-------|----------|-------|
+| `channel` | yes | Channel name. Created automatically if it does not exist. |
+| `title` | yes | 1–255 characters (trimmed). |
+| `body` | yes | Up to 10,000 characters. HTML by default; see `format`. |
+| `format` | no | `html` (default) or `text`. With `text` the body is escaped and line breaks are kept — the safest choice for agents and scripts. |
+| `type` | no | `info` (default), `success`, `warning` or `error`. |
+| `url` | no | Absolute `http(s)` link the client can open. |
+| `data` | no | Any JSON object up to 8 KB, returned unchanged. |
+| `ttl` | no | Lifetime in seconds, at least 60. Values above the maximum are lowered to the maximum. |
+
+Unknown fields are rejected with `400`, so typos never pass silently. The response is `201` with the stored [notification](#data-model).
+
+#### HTML is sanitized on the server
+
+The server keeps a safe subset of HTML and removes everything else before storing it:
+
+- **Kept:** `p br b strong i em u s del ins mark small sub sup code pre blockquote h1–h6 hr ul ol li span a img`.
+- **Links:** `http`, `https`, `mailto`, `tel` and same-site paths (`/…`, `#…`, `?…`). Every link gets `rel="noopener noreferrer nofollow"`; `target="_blank"` is the only allowed target.
+- **Images:** `http(s)` URLs only.
+- **Attributes:** `dir` (`ltr`, `rtl`, `auto`), `lang`, and Quill editor classes (`ql-…`). Event handlers, `style` and everything else are removed.
+- **Removed with their content:** `script`, `style`, `iframe`, `svg`, forms and similar elements. Comments are removed too.
+
+Every notification also has `bodyText`, a plain-text version for push messages, terminals, SMS and screen readers. A body with no visible text left after sanitizing is rejected with `400`.
+
+#### Safe retries with Idempotency-Key
+
+Add an `Idempotency-Key` header (1–128 printable characters, for example a UUID or your own event ID) to make retries safe. Repeating the same request with the same key within 24 hours returns the original notification with status `200` and the header `Idempotency-Replayed: true` instead of sending a duplicate. Reusing a key with a different body returns `409 IDEMPOTENCY_CONFLICT`.
+
+```bash
+curl -X POST {BASE_URL}/notify \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: order-1042-created" \
+  -d '{"channel": "my-shop", "title": "New order", "body": "Order #1042", "format": "text"}'
+```
+
+### POST /broadcast — several channels
+
+Same fields as `/notify`, but instead of `channel` send **either** `channels` (1–50 names; duplicates are ignored) **or** `"all": true` to reach every existing channel. Sending neither is an error, so a missing list can never reach everyone by accident.
+
+```json
+{ "channels": ["shop-a", "shop-b"], "title": "Maintenance tonight", "body": "Downtime 02:00–02:30 UTC", "type": "warning" }
+```
+
+Response: `{ "sent": 2, "channels": ["shop-a", "shop-b"], "notifications": [{ "channel": "shop-a", "id": "…" }, …] }`.
+
+## Reading notifications
+
+There are two read endpoints. Both are public and return only notifications that have not expired.
+
+| Endpoint | Use it for |
+|----------|-----------|
+| `GET /feed?channels=a,b&since=…` | **Keeping a client in sync.** One request covers up to 50 channels and returns only what changed. This is the recommended way to poll. |
+| `GET /notifications/:channel` | Browsing one channel page by page (newest or oldest first, filter by type). Good for history screens. |
+| `GET /notifications/:channel/:id` | Fetching one notification. |
+
+### GET /feed — incremental sync
+
+| Parameter | Default | Meaning |
+|-----------|---------|---------|
+| `channels` | required | Comma-separated channel names, 1–50. |
+| `since` | — | `meta.cursor` from your previous response. Leave it out on the first call. |
+| `limit` | 50 | 1–100 changes per response. |
+
+Without `since` you get a **snapshot**: the newest notifications of the requested channels. With `since` you get only **changes**:
+
+```json
+{
+  "success": true,
+  "data": {
+    "items":   [ /* notifications created or edited since the cursor, newest first */ ],
+    "deleted": [ { "channel": "my-shop", "id": "…", "reason": "deleted" } ],
+    "cleared": [ { "channel": "old-shop", "reason": "cleared" } ]
+  },
+  "meta": { "cursor": "1187", "hasMore": false, "reset": false, "missing": [], "pollAfter": 60 }
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `data.items` | Notifications that are new or were edited. Replace any copy you hold with the same `id`. |
+| `data.deleted` | Notifications that were deleted, expired or pushed out by the per-channel limit (`reason`: `deleted`, `expired`, `evicted`). Remove them. |
+| `data.cleared` | Channels that were emptied or deleted (`reason`: `cleared`, `channel_deleted`). Remove everything you hold for that channel. |
+| `meta.cursor` | Send this as `since` next time. Store it together with your local copy. |
+| `meta.hasMore` | `true` when more changes are waiting. Call again right away with the new cursor. |
+| `meta.reset` | `true` when your cursor was too old or unknown. `items` then holds a fresh snapshot: drop your local copy and start over from it. |
+| `meta.missing` | Requested channels that do not exist (yet). They appear as soon as something is sent to them. |
+| `meta.pollAfter` | Seconds to wait before the next call (0 when `hasMore` is true). |
+
+Apply a response in this order: `cleared`, then `deleted`, then `items`. Also drop anything whose `expiresAt` has passed — expired notifications are reported in `deleted` a few minutes after they expire.
+
+### GET /notifications/:channel — browse one channel
+
+| Parameter | Default | Meaning |
+|-----------|---------|---------|
+| `limit` | 20 | 1–100 |
+| `order` | `desc` | `desc` (newest first) or `asc`. |
+| `type` | — | Only `info`, `success`, `warning` or `error`. |
+| `cursor` | — | `meta.cursor` from the previous page. Keep the same `order` and `type`. |
+
+Pages are stable: new notifications that arrive while you page do not cause duplicates or gaps. The response is `{ "data": [ …notifications ], "meta": { "count", "cursor", "hasMore" } }`; there is no `cursor` on the last page.
+
+## Efficient use
+
+A free Cloudflare account allows 100,000 Worker requests per day, and every API call counts once (the Durable Object behind it has its own, equal daily limit). Static files — the docs, the admin panel, `llms.txt`, `openapi.json` — are free and do not count. When a limit is reached, the API stops answering until 00:00 UTC, so a single badly written client can take the service down for everyone. These rules keep usage low:
+
+1. **Use `/feed`, not one request per channel.** One `/feed` call for 10 channels costs one request; ten `/notifications/:channel` calls cost ten.
+2. **Always send `since`.** A call with no changes is answered from a quick index check and returns an empty list.
+3. **Wait `meta.pollAfter` seconds** between calls (60 by default). Call again immediately only while `meta.hasMore` is `true`.
+4. **Poll only while someone can see the result.** Pause in background tabs (`document.visibilityState`), and sync when an app returns to the foreground.
+5. **Back off on errors.** On `429`, wait the number of seconds in `Retry-After`. On `5xx` or network errors, wait 1, 2, 4, 8… minutes, up to 15.
+6. **Cache on the client.** Keep notifications and the cursor in local storage, a database or a WordPress option so a restart does not mean a full reload.
+
+Recommended intervals:
+
+| Client | When to sync |
+|--------|--------------|
+| WordPress plugin / server cron | Every 5–15 minutes, one `/feed` call for all its channels. |
+| Website widget | On page load, then every 60 s while the tab is visible. |
+| Mobile app | On launch and on resume; background refresh at most every 15 minutes. |
+| AI agent / script | When it needs fresh data, and never faster than `pollAfter`. |
+
+**Budget example:** 50 WordPress sites syncing every 10 minutes (7,200 requests), 300 app users syncing a few times a day (about 2,000) and 500 notifications sent (500) add up to under 10,000 requests a day — 10% of the free limit.
+
+### Example: sync loop in JavaScript
+
+```js
+const BASE = '{BASE_URL}';
+const CHANNELS = ['my-shop', 'server-alerts'];
+let cursor = localStorage.getItem('nm.cursor');
+const store = new Map(JSON.parse(localStorage.getItem('nm.items') || '[]'));
+
+async function sync() {
+  const url = new URL('/feed', BASE);
+  url.searchParams.set('channels', CHANNELS.join(','));
+  if (cursor) url.searchParams.set('since', cursor);
+
+  const res = await fetch(url);
+  if (res.status === 429) return later(Number(res.headers.get('Retry-After') || 60));
+  if (!res.ok) return later(300);
+  const { data, meta } = await res.json();
+
+  if (meta.reset) store.clear();
+  for (const c of data.cleared) for (const [id, n] of store) if (n.channel === c.channel) store.delete(id);
+  for (const d of data.deleted) store.delete(d.id);
+  for (const n of data.items) store.set(n.id, n);
+  for (const [id, n] of store) if (n.expiresAt <= Date.now()) store.delete(id);
+
+  cursor = meta.cursor;
+  localStorage.setItem('nm.cursor', cursor);
+  localStorage.setItem('nm.items', JSON.stringify([...store]));
+  render([...store.values()].sort((a, b) => b.createdAt - a.createdAt));
+
+  return meta.hasMore ? sync() : later(meta.pollAfter);
+}
+
+function later(seconds) {
+  setTimeout(() => (document.visibilityState === 'visible' ? sync() : later(seconds)), seconds * 1000);
+}
+
+sync();
+```
+
+### Example: Python
+
+```python
+import json, time, urllib.request
+
+BASE = "{BASE_URL}"
+cursor, store = None, {}
+
+while True:
+    url = f"{BASE}/feed?channels=my-shop,server-alerts" + (f"&since={cursor}" if cursor else "")
+    with urllib.request.urlopen(url, timeout=15) as r:
+        body = json.load(r)
+    data, meta = body["data"], body["meta"]
+    if meta["reset"]:
+        store.clear()
+    for c in data["cleared"]:
+        store = {k: v for k, v in store.items() if v["channel"] != c["channel"]}
+    for d in data["deleted"]:
+        store.pop(d["id"], None)
+    for n in data["items"]:
+        store[n["id"]] = n
+    cursor = meta["cursor"]
+    time.sleep(0 if meta["hasMore"] else meta["pollAfter"])
+```
+
+## Managing notifications and channels
+
+All of these need authentication.
+
+| Request | What it does |
+|---------|--------------|
+| `PATCH /notifications/:channel/:id` | Change `title`, `body` (with optional `format`), `type`, `url` or `data`. Send `null` for `url` or `data` to remove them. The expiry time does not change. Edited notifications show up in `/feed` again with a newer `updatedAt`. |
+| `DELETE /notifications/:channel/:id` | Delete one notification. |
+| `DELETE /notifications/:channel` | Delete every notification in a channel; the channel stays. |
+| `GET /channels` | All channels with counts per type. |
+| `POST /channels` | Create a channel: `{ "name": "my-shop" }`. Returns `201` when created and `200` when it already existed (`meta.created` tells which). |
+| `GET /channels/:channel/stats` | Active notifications per type for one channel. |
+| `DELETE /channels/:channel` | Delete a channel and all of its notifications. |
+
+Each channel keeps at most 1,000 notifications (configurable). When a new one would exceed the limit, the oldest one is removed and reported in `/feed` with `reason: "evicted"`.
+
+## Data model
+
+### Notification
+
+```ts
+{
+  id: string;          // UUID
+  channel: string;
+  title: string;
+  body: string;        // sanitized HTML
+  bodyText: string;    // plain-text version of body
+  type: "info" | "success" | "warning" | "error";
+  url?: string;        // absolute http(s) link
+  data?: object;       // your JSON, unchanged
+  createdAt: number;   // Unix milliseconds
+  updatedAt: number;   // Unix milliseconds; later than createdAt after an edit
+  expiresAt: number;   // Unix milliseconds
+}
+```
+
+### Channel
+
+```ts
+{
+  name: string;
+  createdAt: number;
+  totalSent: number;           // every notification ever sent, including expired ones
+  lastActivityAt: number | null;
+  stats: { total: number, byType: { info, success, warning, error } }  // active notifications
+}
+```
+
+Active counts include notifications that expired in the last few minutes; expired notifications are removed in batches.
+
+## Displaying notifications safely
+
+- The server already sanitizes `body`, but treat it as untrusted anyway: run it through your platform's sanitizer before inserting it into a page (`DOMPurify.sanitize(body)` in browsers, `wp_kses_post( $body )` in WordPress).
+- Use `bodyText` wherever HTML cannot be shown: push notifications, emails, logs, terminals, SMS and AI prompts.
+- Add `dir="auto"` to the elements that show `title` and `body` so Persian, Kurdish and Arabic text is laid out right to left automatically.
+- Open `url` with `rel="noopener noreferrer"`.
+
+## Errors
+
+Every error has the same shape:
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "INVALID_BODY",
+    "message": "title: Too small: expected string to have >=1 characters",
+    "details": [ { "path": "title", "message": "Too small: expected string to have >=1 characters" } ]
+  }
+}
+```
+
+| Code | HTTP | When |
+|------|------|------|
+| `INVALID_BODY` | 400 | The JSON body is missing, malformed or fails validation. `details` lists every problem. |
+| `INVALID_CHANNEL` | 400 | A channel name breaks the naming rules. |
+| `INVALID_QUERY` | 400 | A query parameter is invalid. |
+| `INVALID_CURSOR` | 400 | The list cursor is invalid or was created with a different `order`/`type`. |
+| `UNAUTHORIZED` | 401 | Missing, wrong or expired token, or wrong login. |
+| `NOT_FOUND` | 404 | The channel, notification or route does not exist. |
+| `METHOD_NOT_ALLOWED` | 405 | The path exists but not with this method; see the `Allow` header. |
+| `IDEMPOTENCY_CONFLICT` | 409 | An `Idempotency-Key` was reused with a different body. |
+| `PAYLOAD_TOO_LARGE` | 413 | The request body is larger than 64 KB. |
+| `UNSUPPORTED_MEDIA_TYPE` | 415 | Write requests must use `Content-Type: application/json`. |
+| `RATE_LIMITED` | 429 | Too many requests or failed logins; wait `Retry-After` seconds. |
+| `NOT_CONFIGURED` | 503 | Panel login is disabled because no password is set. |
+| `INTERNAL_ERROR` | 500 | Unexpected failure. Retry with backoff. |
+
+## Limits
+
+| Limit | Value |
+|-------|-------|
+| Channel name | 1–64 characters: `a-z`, `0-9`, `-` (not first or last) |
+| Title | 255 characters |
+| Body | 10,000 characters |
+| `data` | 8 KB as JSON |
+| `url` | 2,048 characters |
+| Request body | 64 KB |
+| TTL | 60 seconds to 30 days (default 7 days) |
+| Notifications per channel | 1,000 (oldest removed first) |
+| Channels per `/feed` or `/broadcast` call | 50 |
+| Public reads | 120 per minute per IP address (best effort) |
+| Failed logins | 5 per 15 minutes per IP, then a 15-minute lock |
+| Session lifetime | 12 hours |
+
+Cloudflare's own free-plan limits apply on top: 100,000 Worker requests, 100,000 Durable Object requests, 5 million SQLite rows read and 100,000 rows written per day. See [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) and [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+
+## Guide for AI agents
+
+If you are an automated agent using this API:
+
+1. Read [`/openapi.json`](/openapi.json) for exact schemas. The base URL is the origin you fetched this document from.
+2. **Publishing:** `POST /notify` with `Authorization: Bearer <API key>` and `Content-Type: application/json`. Prefer `"format": "text"` unless you need formatting. Always send an `Idempotency-Key` header (for example a hash of the event) so retries never create duplicates.
+3. **Reading:** use `GET /feed?channels=…` and store `meta.cursor`; pass it as `since` next time. Do not call more often than `meta.pollAfter` seconds unless `meta.hasMore` is `true`.
+4. **Errors:** on `400`, read `error.details` and fix the request rather than retrying it unchanged. On `429`, wait `Retry-After` seconds. On `5xx`, retry with exponential backoff.
+5. Use `bodyText` when you pass notification content to a language model or show it as plain text.
+6. Never put secrets, passwords or personal data in notifications: channels are readable by anyone who knows their name.
+
+## Client SDKs
+
+The repository includes read-only clients in [`sdk/`](https://github.com/iprodev/CF-Notification-Manager/tree/main/sdk) for JavaScript, Python, Go, PHP and WordPress (admin notices). They use `GET /notifications/:channel` and keep working with this version. Support for `/feed` is planned for the next release; until then, poll them no more often than every few minutes.
+
+## Deploying your own copy
+
+The service runs on a free Cloudflare account. No domain is needed — it is served from `https://<name>.<your-account>.workers.dev`.
+
+**From GitHub (no computer needed):**
+
+1. Fork the repository.
+2. In the Cloudflare dashboard, open **Workers & Pages** once so your `workers.dev` subdomain exists.
+3. Create an API token from the **Edit Cloudflare Workers** template and note your account ID.
+4. In your fork, open **Settings → Secrets and variables → Actions** and add `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `UI_PASSWORD` (at least 8 characters) and `API_KEY` (a long random string).
+5. Open **Actions → Deploy → Run workflow**. Later pushes to `main` are tested and deployed automatically.
+
+**From a computer:**
+
+```bash
+npm ci
+npx wrangler login
+npx wrangler secret put UI_PASSWORD
+npx wrangler secret put API_KEY
+npm run deploy
+```
+
+Settings live in `wrangler.jsonc` under `vars`:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `UI_USERNAME` | `admin` | Panel username. |
+| `MAX_NOTIFICATIONS_PER_CHANNEL` | `1000` | Oldest notifications are removed above this. |
+| `DEFAULT_TTL_SECONDS` | `604800` | Used when a request has no `ttl` (7 days). |
+| `MAX_TTL_SECONDS` | `2592000` | Upper bound for `ttl` (30 days). |
+| `SESSION_TTL_SECONDS` | `43200` | Panel session lifetime (12 hours). |
+| `MIN_POLL_INTERVAL_SECONDS` | `60` | Value of `meta.pollAfter`. Raise it to save requests. |
+| `PUBLIC_RATE_LIMIT_PER_MINUTE` | `120` | Public reads per IP per minute. |
+| `ADMIN_CORS_ORIGINS` | empty | Comma-separated origins allowed to call write endpoints from a browser. Empty means same-origin only. Public reads always allow every origin. |
+
+Secrets: `UI_PASSWORD` enables the panel login and `API_KEY` enables programmatic access. Both need at least 8 characters; set them with `wrangler secret put` or through the GitHub workflow, never in `wrangler.jsonc`.
+
+## Changes in version 2
+
+Version 2 replaces Workers KV with a SQLite-backed Durable Object. That fixes lost counter updates, duplicate pages and KV's daily list/write limits. Breaking changes:
+
+- Panel tokens are now random, expiring session tokens. The old `base64(username:password)` token is no longer accepted.
+- `POST /broadcast` needs `channels` or `"all": true`; an empty or missing list is an error instead of "send to everyone".
+- `ttl` must be at least 60 seconds (Cloudflare's minimum); a smaller value is `400` instead of a server error.
+- Validation errors are `400` with `details` instead of `500`, and unknown fields are rejected.
+- `POST /channels` returns `200` (not `201`) when the channel already existed.
+- The admin panel moved to `/admin/`; `UI_PATH` was removed.
+- List cursors have a new format; cursors from version 1 are rejected with `INVALID_CURSOR`.
+- Notifications gained `bodyText`, `updatedAt` and the optional `url`; the body limit grew from 2,000 to 10,000 characters.
+- Data stored in KV by version 1 is not migrated.
