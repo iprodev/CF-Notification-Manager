@@ -15,6 +15,8 @@ export type ErrorCode =
   | 'PAYLOAD_TOO_LARGE'
   | 'UNSUPPORTED_MEDIA_TYPE'
   | 'IDEMPOTENCY_CONFLICT'
+  | 'UPGRADE_REQUIRED'
+  | 'UNAVAILABLE'
   | 'INTERNAL_ERROR';
 
 export interface ErrorDetail {

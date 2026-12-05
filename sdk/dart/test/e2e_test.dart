@@ -1,4 +1,5 @@
 // End-to-end tests against a running Worker (NM_BASE_URL, NM_API_KEY); see sdk/e2e/run.sh.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -113,6 +114,23 @@ void main() {
           throwsA(isA<NotificationApiException>().having((e) => e.details.first['path'], 'path', 'title')));
       await expectLater(NotificationClient(base!, apiKey: 'wrong-wrong-wrong').listChannels(),
           throwsA(isA<NotificationApiException>().having((e) => e.status, 'status', 401)));
+    });
+
+    test('live() pushes changes over WebSocket', () async {
+      final ch = uniq();
+      await admin.notify(channel: ch, title: 'Before', body: 'x', format: 'text');
+      final results = StreamIterator(reader.sync([ch]).live());
+      expect(await results.moveNext(), isTrue);
+      expect(results.current.notifications.map((n) => n.title), ['Before']);
+
+      final n = await admin.notify(channel: ch, title: 'Live!', body: 'y', format: 'text');
+      expect(await results.moveNext(), isTrue);
+      expect(results.current.added.map((x) => x.id), [n.id]);
+
+      await admin.deleteNotification(ch, n.id);
+      expect(await results.moveNext(), isTrue);
+      expect(results.current.removed, [n.id]);
+      await results.cancel();
     });
 
     test('watch() emits and stops on cancel', () async {

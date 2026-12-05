@@ -336,11 +336,15 @@ export class FeedSync {
       rounds++;
     } while (page.hasMore && rounds < 50);
 
-    const now = Date.now();
-    for (const [id, n] of this._items) if (n.expiresAt <= now) this._items.delete(id);
     this._pollAfter = page.pollAfter;
     this._missing = page.missing;
+    return this._diff(before);
+  }
 
+  /** Drops expired items and describes what changed since `before`. */
+  _diff(before) {
+    const now = Date.now();
+    for (const [id, n] of this._items) if (n.expiresAt <= now) this._items.delete(id);
     const added = [];
     const updated = [];
     for (const [id, n] of this._items) {
@@ -423,6 +427,144 @@ export class FeedSync {
     };
   }
 }
+
+// ─── Real-time ────────────────────────────────────────────────────────────────
+
+/**
+ * Real-time version of `watch()`: one WebSocket to /ws receives every change as it
+ * happens (one request per connection instead of one per poll). Reconnects with
+ * exponential backoff and resumes from the last cursor, sends a "ping" heartbeat,
+ * closes while the page is hidden, and falls back to `watch()` where WebSocket is
+ * not available. Returns a function that stops it.
+ *
+ * @param {(result: SyncResult) => void} onChange
+ * @param {{ onError?: (err: Error) => void, onStatus?: (status: 'connecting'|'live'|'offline') => void,
+ *   pauseWhenHidden?: boolean, heartbeatSeconds?: number, WebSocket?: typeof WebSocket }} [opts]
+ * @returns {() => void}
+ */
+FeedSync.prototype.live = function live(onChange, opts = {}) {
+  const { onError, onStatus, pauseWhenHidden = true, heartbeatSeconds = 240 } = opts;
+  const WS = opts.WebSocket ?? globalThis.WebSocket;
+  if (typeof WS !== 'function') return this.watch(onChange, { onError, pauseWhenHidden });
+
+  const doc = typeof document !== 'undefined' ? document : null;
+  const hidden = () => Boolean(pauseWhenHidden && doc && doc.visibilityState === 'hidden');
+  let stopped = false;
+  let socket = null;
+  let retry = 0;
+  let reconnectTimer = null;
+  let heartbeat = null;
+  let pongTimer = null;
+  let first = true;
+  let before = new Map(this._items);
+
+  const status = (s) => onStatus?.(s);
+  const clearTimers = () => {
+    clearInterval(heartbeat);
+    clearTimeout(pongTimer);
+    heartbeat = pongTimer = null;
+  };
+
+  const emit = () => {
+    const result = this._diff(before);
+    before = new Map(this._items);
+    if (first || result.changed) onChange(result);
+    first = false;
+  };
+
+  const connect = () => {
+    reconnectTimer = null;
+    if (stopped || socket || hidden()) return;
+    const url = new URL(this.client._baseUrl + '/ws');
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.searchParams.set('channels', this.channels.join(','));
+    if (this._cursor) url.searchParams.set('since', this._cursor);
+
+    status('connecting');
+    let opened = false;
+    const ws = new WS(url.toString());
+    socket = ws;
+
+    ws.onopen = () => {
+      opened = true;
+      retry = 0;
+      status('live');
+      heartbeat = setInterval(() => {
+        if (ws.readyState !== 1) return;
+        ws.send('ping');
+        pongTimer = setTimeout(() => ws.close(), 15_000);
+      }, heartbeatSeconds * 1000);
+    };
+
+    ws.onmessage = (event) => {
+      const text = typeof event.data === 'string' ? event.data : String(event.data);
+      if (text === 'pong') return clearTimeout(pongTimer);
+      let msg;
+      try {
+        msg = JSON.parse(text);
+      } catch {
+        return;
+      }
+      if (msg.type !== 'sync' && msg.type !== 'changes') return;
+      this._apply({
+        items: msg.data?.items ?? [],
+        deleted: msg.data?.deleted ?? [],
+        cleared: msg.data?.cleared ?? [],
+        cursor: msg.meta?.cursor,
+        reset: Boolean(msg.meta?.reset),
+      });
+      if (msg.type === 'sync') {
+        this._missing = msg.meta?.missing ?? [];
+        if (msg.meta?.hasMore) return; // more catch-up pages follow
+      }
+      emit();
+    };
+
+    ws.onerror = () => {};
+    ws.onclose = () => {
+      if (socket !== ws) return;
+      socket = null;
+      clearTimers();
+      status('offline');
+      if (stopped || hidden()) return;
+      if (!opened) {
+        retry++;
+        onError?.(new NotificationAPIError('NETWORK_ERROR', 'WebSocket connection failed'));
+        // Keep data fresh with a single poll while the socket keeps failing.
+        if (retry === 3) this.sync().then(() => emit(), (err) => onError?.(err));
+      }
+      const delay = Math.min(1000 * 2 ** retry, 60_000) + Math.random() * 1000;
+      reconnectTimer = setTimeout(connect, delay);
+    };
+  };
+
+  const onVisibility = () => {
+    if (stopped) return;
+    if (doc.visibilityState === 'hidden') {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      const ws = socket;
+      socket = null;
+      clearTimers();
+      ws?.close(1000);
+      status('offline');
+    } else if (!socket && !reconnectTimer) {
+      connect();
+    }
+  };
+  if (doc && pauseWhenHidden) doc.addEventListener('visibilitychange', onVisibility);
+
+  connect();
+  return () => {
+    stopped = true;
+    clearTimeout(reconnectTimer);
+    clearTimers();
+    const ws = socket;
+    socket = null;
+    ws?.close(1000);
+    if (doc && pauseWhenHidden) doc.removeEventListener('visibilitychange', onVisibility);
+  };
+};
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 

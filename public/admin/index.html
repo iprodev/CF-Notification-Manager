@@ -65,6 +65,10 @@
       <div class="flex items-center gap-3">
         <div class="w-7 h-7 bg-indigo-500 rounded-lg flex items-center justify-center text-xs font-bold select-none">N</div>
         <h1 class="text-base font-semibold tracking-tight hidden sm:block">Notification Manager</h1>
+        <span class="flex items-center gap-1.5 text-xs text-gray-400" :title="liveState === 'live' ? 'Updates arrive instantly' : 'Reconnecting…'">
+          <span class="w-2 h-2 rounded-full" :class="liveState === 'live' ? 'bg-green-500' : (liveState === 'connecting' ? 'bg-yellow-500 animate-pulse' : 'bg-gray-500')"></span>
+          <span x-text="liveState === 'live' ? 'Live' : (liveState === 'connecting' ? 'Connecting' : 'Offline')"></span>
+        </span>
       </div>
       <div class="flex items-center gap-2">
         <button @click="openSendModal('')"

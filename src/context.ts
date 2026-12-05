@@ -38,6 +38,7 @@ export type HubClient = Pick<
   | 'login'
   | 'validateSession'
   | 'revokeSession'
+  | 'fetch'
 >;
 
 export function hub(env: Env): HubClient {

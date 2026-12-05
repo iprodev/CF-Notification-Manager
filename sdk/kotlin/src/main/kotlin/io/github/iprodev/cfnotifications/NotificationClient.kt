@@ -26,6 +26,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
@@ -58,6 +60,37 @@ public class NotificationClient(
     private val http: OkHttpClient = (httpClient ?: sharedClient).newBuilder()
         .callTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
         .build()
+
+    // Protocol-level pings keep the socket alive and are not billed.
+    private val wsHttp: OkHttpClient by lazy {
+        http.newBuilder().callTimeout(0, TimeUnit.MILLISECONDS).pingInterval(60, TimeUnit.SECONDS).build()
+    }
+
+    internal fun openWebSocket(channels: List<String>, since: String?, listener: WebSocketListener): WebSocket {
+        val url = url("ws") {
+            addQueryParameter("channels", channels.joinToString(","))
+            if (!since.isNullOrEmpty()) addQueryParameter("since", since)
+        }
+        return wsHttp.newWebSocket(Request.Builder().url(url).header("User-Agent", "cf-notifications-kotlin/$VERSION").build(), listener)
+    }
+
+    internal fun parseFeedMessage(text: String): Pair<String, FeedResult>? {
+        val msg = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return null
+        val type = msg["type"]?.jsonPrimitive?.contentOrNull ?: return null
+        if (type != "sync" && type != "changes") return null
+        val data = msg["data"]?.jsonObject ?: return null
+        val meta = msg["meta"]?.jsonObject
+        return type to FeedResult(
+            items = decodeList(data["items"]),
+            deleted = data["deleted"]?.let { json.decodeFromJsonElement(ListSerializer(Removal.serializer()), it) } ?: emptyList(),
+            cleared = data["cleared"]?.let { json.decodeFromJsonElement(ListSerializer(Clear.serializer()), it) } ?: emptyList(),
+            cursor = meta?.get("cursor")?.jsonPrimitive?.contentOrNull ?: "",
+            hasMore = meta?.get("hasMore")?.jsonPrimitive?.contentOrNull == "true",
+            reset = meta?.get("reset")?.jsonPrimitive?.contentOrNull == "true",
+            missing = meta?.get("missing")?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList(),
+            pollAfter = 0,
+        )
+    }
 
     // ─── Reading (public) ──────────────────────────────────────────────────────
 

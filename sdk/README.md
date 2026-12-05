@@ -13,6 +13,8 @@ Official clients for the Notification Manager API. Each one covers the whole API
 | PHP | [`php/`](php/) | copy one file, or Composer | PHP apps, Laravel |
 | WordPress | [`wordpress/`](wordpress/) | copy one file into your plugin | Admin notices in WordPress plugins |
 
+**Real time:** the JavaScript, Dart/Flutter and Kotlin SDKs also have `live()`. It keeps a WebSocket to `/ws` open, so changes arrive instantly, reconnects with backoff and resumes from the cursor. The JavaScript version falls back to polling where WebSocket is not available. Server-side SDKs keep polling `/feed`, which suits processes that run from cron or start and stop often.
+
 All SDKs follow the same rules:
 
 - **Reading is public; writing needs an API key.** Never ship the API key inside an app or a web page. Publish from your server.

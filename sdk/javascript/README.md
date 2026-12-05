@@ -17,13 +17,13 @@ const client = new NotificationClient('https://your-worker.workers.dev');
 const saved = JSON.parse(localStorage.getItem('nm') || 'null');
 const sync = client.sync(['my-shop', 'server-alerts'], { state: saved });
 
-const stop = sync.watch((result) => {
+const stop = sync.live((result) => {
   localStorage.setItem('nm', JSON.stringify(sync));
   render(result.notifications); // newest first; result.added / updated / removed say what changed
-}, { onError: console.warn });
+}, { onError: console.warn, onStatus: (s) => setBadge(s) /* connecting | live | offline */ });
 ```
 
-`watch()` waits `pollAfter` seconds between requests and pauses while the tab is hidden. Call `stop()` to end it. Insert `body` only after sanitizing it (for example with `DOMPurify.sanitize(n.body)`), or show `n.bodyText`.
+`live()` keeps a WebSocket open, so changes arrive instantly. It reconnects with backoff, resumes from the last cursor and closes while the tab is hidden. Where WebSocket is not available it falls back to `watch()`, which polls `/feed` every `pollAfter` seconds. In Node.js 18–21, pass a WebSocket implementation: `{ WebSocket: (await import('ws')).default }`. Call `stop()` to end either one. Insert `body` only after sanitizing it (for example with `DOMPurify.sanitize(n.body)`), or show `n.bodyText`.
 
 ## Publish (server side)
 

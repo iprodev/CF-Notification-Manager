@@ -129,6 +129,49 @@ export const spec = {
         },
       },
     },
+    '/ws': {
+      get: {
+        tags: ['Read'],
+        operationId: 'realtime',
+        summary: 'Real-time updates over WebSocket',
+        description:
+          'Open with `Upgrade: websocket` (wss://…/ws?channels=a,b&since=<cursor>). The server first sends one or more ' +
+          '`{"type":"sync","data":{items,deleted,cleared},"meta":{cursor,hasMore,reset,missing}}` messages (the same pages ' +
+          'as GET /feed), then a `{"type":"changes","data":{items,deleted,cleared},"meta":{cursor}}` message whenever ' +
+          'something changes. Apply them exactly like /feed and keep the latest `meta.cursor`; reconnect with `since=<cursor>` ' +
+          'after a disconnect (exponential backoff). Heartbeat: send the text `ping` (answer: `pong`) every few minutes, or use ' +
+          'protocol-level ping frames. One connection costs one request no matter how many messages it receives.',
+        parameters: [
+          {
+            name: 'channels',
+            in: 'query',
+            required: true,
+            description: 'Comma-separated channel names (1-50).',
+            schema: { type: 'string' },
+          },
+          {
+            name: 'since',
+            in: 'query',
+            required: false,
+            description: 'Last meta.cursor received (from /feed or this socket).',
+            schema: { type: 'string', pattern: '^\\d{1,15}$' },
+          },
+        ],
+        responses: {
+          101: { description: 'Switching Protocols — the WebSocket is open' },
+          400: errorRef('BadRequest'),
+          426: {
+            description: 'Not a WebSocket request',
+            content: { 'application/json': { schema: ref('Error') } },
+          },
+          429: errorRef('RateLimited'),
+          503: {
+            description: 'Too many open connections; poll /feed instead or retry later',
+            content: { 'application/json': { schema: ref('Error') } },
+          },
+        },
+      },
+    },
     '/notifications/{channel}': {
       get: {
         tags: ['Read'],
@@ -532,6 +575,8 @@ export const spec = {
                   'PAYLOAD_TOO_LARGE',
                   'UNSUPPORTED_MEDIA_TYPE',
                   'IDEMPOTENCY_CONFLICT',
+                  'UPGRADE_REQUIRED',
+                  'UNAVAILABLE',
                   'INTERNAL_ERROR',
                 ],
               },

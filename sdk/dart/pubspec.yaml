@@ -5,10 +5,11 @@ repository: https://github.com/iprodev/CF-Notification-Manager/tree/main/sdk/dar
 topics: [notifications, cloudflare, flutter]
 
 environment:
-  sdk: ">=3.0.0 <4.0.0"
+  sdk: ">=3.3.0 <4.0.0"
 
 dependencies:
   http: ">=1.1.0 <2.0.0"
+  web_socket_channel: ">=3.0.0 <4.0.0"
 
 dev_dependencies:
   lints: ">=3.0.0 <7.0.0"

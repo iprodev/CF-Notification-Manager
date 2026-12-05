@@ -2,7 +2,9 @@ package io.github.iprodev.cfnotifications
 
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -121,5 +123,26 @@ class NotificationClientTest {
         val ch = uniq()
         admin.notify(NotifyInput(ch, "Watched", "x", format = "text"))
         assertEquals("Watched", reader.sync(listOf(ch)).watch().first().notifications.single().title)
+    }
+
+    @Test
+    fun liveOverWebSocket() = runBlocking {
+        if (base.isEmpty()) return@runBlocking println("skipped: NM_BASE_URL not set")
+        val admin = NotificationClient(base, apiKey = key)
+        val ch = uniq()
+        admin.notify(NotifyInput(ch, "Before", "x", format = "text"))
+        val results = kotlinx.coroutines.channels.Channel<SyncResult>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val job = launch { NotificationClient(base).sync(listOf(ch)).live().collect { results.send(it) } }
+        try {
+            withTimeout(10_000) {
+                assertEquals(listOf("Before"), results.receive().notifications.map { it.title })
+                val n = admin.notify(NotifyInput(ch, "Live!", "y", format = "text"))
+                assertEquals(listOf(n.id), results.receive().added.map { it.id })
+                admin.deleteNotification(ch, n.id)
+                assertEquals(listOf(n.id), results.receive().removed)
+            }
+        } finally {
+            job.cancel()
+        }
     }
 }

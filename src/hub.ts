@@ -20,6 +20,11 @@ const PURGE_GAP_MS = 5 * 60_000;
 /** Housekeeping (sessions, tombstones, idempotency keys) runs at least this often while there is data. */
 const HOUSEKEEPING_INTERVAL_MS = 6 * 60 * 60_000;
 const PURGE_BATCH = 1000;
+/** Channel names are WebSocket tags when a socket follows at most this many channels. */
+const MAX_TAGS_PER_SOCKET = 10;
+const MULTI_TAG = 'ch:*';
+const MAX_SOCKETS = 10_000;
+const MAX_SYNC_PAGES = 50;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const LOGIN_MAX_FAILURES = 5;
@@ -122,6 +127,17 @@ END;
 
 type Row = Record<string, SqlStorageValue>;
 
+/** One change, collected during a transaction and pushed to WebSocket clients after it commits. */
+type Change =
+  | { seq: number; channel: string; notification: Notification }
+  | { seq: number; channel: string; removedId: string; reason: RemovalReason }
+  | { seq: number; channel: string; clearReason: ClearReason };
+
+interface SocketAttachment {
+  channels: string[];
+  connectedAt: number;
+}
+
 interface NotificationRow extends Row {
   id: string;
   channel: string;
@@ -188,6 +204,7 @@ function placeholders(n: number): string {
  */
 export class NotificationHub extends DurableObject<Env> {
   private readonly sql: SqlStorage;
+  private changes: Change[] = [];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -195,6 +212,20 @@ export class NotificationHub extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec(SCHEMA);
     });
+    // Heartbeats are answered by the runtime without waking the object.
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+  }
+
+  /** Runs `fn` in a transaction, then pushes the changes it recorded to connected WebSockets. */
+  private mutate<T>(fn: () => T): T {
+    this.changes = [];
+    try {
+      const result = this.ctx.storage.transactionSync(fn);
+      this.pushChanges(this.changes);
+      return result;
+    } finally {
+      this.changes = [];
+    }
   }
 
   // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -245,6 +276,8 @@ export class NotificationHub extends DurableObject<Env> {
       reason,
       now,
     );
+    if (id === null) this.changes.push({ seq, channel, clearReason: reason as ClearReason });
+    else this.changes.push({ seq, channel, removedId: id, reason: reason as RemovalReason });
     return seq;
   }
 
@@ -310,7 +343,7 @@ export class NotificationHub extends DurableObject<Env> {
   }
 
   async clearChannel(name: string): Promise<number | null> {
-    return this.ctx.storage.transactionSync(() => {
+    return this.mutate(() => {
       if (!this.channelRow(name)) return null;
       const now = Date.now();
       const removed = this.countInChannel(name);
@@ -322,7 +355,7 @@ export class NotificationHub extends DurableObject<Env> {
   }
 
   async deleteChannel(name: string): Promise<number | null> {
-    return this.ctx.storage.transactionSync(() => {
+    return this.mutate(() => {
       if (!this.channelRow(name)) return null;
       const now = Date.now();
       const removed = this.countInChannel(name);
@@ -336,7 +369,7 @@ export class NotificationHub extends DurableObject<Env> {
   // ─── Notifications ──────────────────────────────────────────────────────────
 
   async publish(req: PublishRequest): Promise<PublishResult> {
-    const result = this.ctx.storage.transactionSync((): PublishResult => {
+    const result = this.mutate((): PublishResult => {
       const now = Date.now();
 
       if (req.idempotency) {
@@ -359,6 +392,7 @@ export class NotificationHub extends DurableObject<Env> {
         this.ensureChannel(channel, now);
         const seq = this.nextSeq();
         const id = crypto.randomUUID();
+        const changeIndex = this.changes.length;
         this.sql.exec(
           `INSERT INTO notifications
              (id, channel, type, title, body, body_text, url, data, created_at, updated_at, expires_at, seq)
@@ -398,6 +432,8 @@ export class NotificationHub extends DurableObject<Env> {
         if (content.url !== undefined) n.url = content.url;
         if (content.data !== undefined) n.data = content.data;
         created.push(n);
+        // Insert before any eviction this publish caused, to keep changes in seq order.
+        this.changes.splice(changeIndex, 0, { seq, channel, notification: n });
       }
 
       if (req.idempotency) {
@@ -464,7 +500,7 @@ export class NotificationHub extends DurableObject<Env> {
   }
 
   async updateNotification(channel: string, id: string, patch: NotificationPatch): Promise<Notification | null> {
-    return this.ctx.storage.transactionSync(() => {
+    return this.mutate(() => {
       const now = Date.now();
       const row = this.first<NotificationRow>(
         'SELECT * FROM notifications WHERE id = ? AND channel = ? AND expires_at > ?',
@@ -498,12 +534,14 @@ export class NotificationHub extends DurableObject<Env> {
         id,
       );
       this.touchChannel(channel, next.seq, now);
-      return toNotification(next);
+      const updated = toNotification(next);
+      this.changes.push({ seq: next.seq, channel, notification: updated });
+      return updated;
     });
   }
 
   async deleteNotification(channel: string, id: string): Promise<boolean> {
-    return this.ctx.storage.transactionSync(() => {
+    return this.mutate(() => {
       const row = this.first<{ id: string; channel: string }>(
         'SELECT id, channel FROM notifications WHERE id = ? AND channel = ?',
         id,
@@ -597,6 +635,124 @@ export class NotificationHub extends DurableObject<Env> {
     return result;
   }
 
+  // ─── Real-time (WebSocket hibernation) ──────────────────────────────────────
+
+  /** Handles `/ws` upgrades forwarded by the Worker (channels already validated there). */
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname !== '/ws' || request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+      return new Response('Not found', { status: 404 });
+    }
+    if (this.ctx.getWebSockets().length >= MAX_SOCKETS) {
+      return new Response('Too many connections', { status: 503, headers: { 'Retry-After': '60' } });
+    }
+    const channels = (url.searchParams.get('channels') ?? '').split(',').filter(Boolean);
+    const sinceRaw = url.searchParams.get('since');
+    const since = sinceRaw === null ? null : Number(sinceRaw);
+    if (channels.length === 0 || (since !== null && !Number.isSafeInteger(since))) {
+      return new Response('Bad request', { status: 400 });
+    }
+
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    const tags = channels.length <= MAX_TAGS_PER_SOCKET ? channels.map((c) => `ch:${c}`) : [MULTI_TAG];
+    this.ctx.acceptWebSocket(server, tags);
+    const attachment: SocketAttachment = { channels, connectedAt: Date.now() };
+    server.serializeAttachment(attachment);
+
+    // Catch-up: the same pages /feed would return, so clients need no extra request.
+    let cursor = since;
+    for (let page = 0; page < MAX_SYNC_PAGES; page++) {
+      const result = await this.feed(channels, cursor, 100);
+      server.send(
+        JSON.stringify({
+          type: 'sync',
+          data: { items: result.items, deleted: result.deleted, cleared: result.cleared },
+          meta: {
+            cursor: String(result.cursor),
+            hasMore: result.hasMore,
+            reset: result.reset,
+            missing: result.missing,
+          },
+        }),
+      );
+      if (!result.hasMore) break;
+      cursor = result.cursor;
+    }
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /** Sends committed changes to every socket that follows the affected channels. */
+  private pushChanges(changes: Change[]): void {
+    if (changes.length === 0) return;
+    const byChannel = new Map<string, Change[]>();
+    for (const c of changes) {
+      const list = byChannel.get(c.channel);
+      if (list) list.push(c);
+      else byChannel.set(c.channel, [c]);
+    }
+
+    const perSocket = new Map<WebSocket, Change[]>();
+    const add = (ws: WebSocket, list: Change[]) => {
+      const existing = perSocket.get(ws);
+      if (existing) existing.push(...list);
+      else perSocket.set(ws, [...list]);
+    };
+    for (const [channel, list] of byChannel) {
+      for (const ws of this.ctx.getWebSockets(`ch:${channel}`)) add(ws, list);
+    }
+    for (const ws of this.ctx.getWebSockets(MULTI_TAG)) {
+      const att = ws.deserializeAttachment() as SocketAttachment | null;
+      for (const channel of att?.channels ?? []) {
+        const list = byChannel.get(channel);
+        if (list) add(ws, list);
+      }
+    }
+
+    for (const [ws, list] of perSocket) {
+      list.sort((a, b) => a.seq - b.seq);
+      const data = {
+        items: [] as Notification[],
+        deleted: [] as { channel: string; id: string; reason: RemovalReason }[],
+        cleared: [] as { channel: string; reason: ClearReason }[],
+      };
+      for (const c of list) {
+        if ('notification' in c) data.items.push(c.notification);
+        else if ('removedId' in c) data.deleted.push({ channel: c.channel, id: c.removedId, reason: c.reason });
+        else data.cleared.push({ channel: c.channel, reason: c.clearReason });
+      }
+      try {
+        ws.send(JSON.stringify({ type: 'changes', data, meta: { cursor: String(list[list.length - 1]!.seq) } }));
+      } catch {
+        // The socket is closing; the client will reconnect with its last cursor.
+      }
+    }
+  }
+
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    // "ping" is answered by the auto-response; anything else is not part of the protocol.
+    if (message !== 'ping') {
+      ws.send(JSON.stringify({ type: 'error', message: 'Send "ping" as a heartbeat; nothing else is accepted' }));
+    }
+  }
+
+  override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    try {
+      ws.close(code === 1005 || code === 1006 ? 1000 : code, reason);
+    } catch {
+      /* already closed */
+    }
+  }
+
+  override async webSocketError(ws: WebSocket): Promise<void> {
+    try {
+      ws.close(1011, 'error');
+    } catch {
+      /* already closed */
+    }
+  }
+
   // ─── Sessions & login throttling ────────────────────────────────────────────
 
   async login(ip: string, credentialsValid: boolean, tokenHash: string, ttlSeconds: number): Promise<LoginResult> {
@@ -664,7 +820,7 @@ export class NotificationHub extends DurableObject<Env> {
 
   /** Removes expired data. Public so tests can drive it deterministically. */
   purge(now: number): { expired: number } {
-    return this.ctx.storage.transactionSync(() => {
+    return this.mutate(() => {
       const expired = this.all<{ id: string; channel: string }>(
         'SELECT id, channel FROM notifications WHERE expires_at <= ? ORDER BY expires_at LIMIT ?',
         now,

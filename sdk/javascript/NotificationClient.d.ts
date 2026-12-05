@@ -160,4 +160,15 @@ export declare class FeedSync {
     onChange: (result: SyncResult) => void,
     options?: { onError?: (error: Error) => void; pauseWhenHidden?: boolean; minIntervalSeconds?: number },
   ): () => void;
+  /** Real-time over WebSocket, falling back to watch() where WebSocket is missing. */
+  live(
+    onChange: (result: SyncResult) => void,
+    options?: {
+      onError?: (error: Error) => void;
+      onStatus?: (status: 'connecting' | 'live' | 'offline') => void;
+      pauseWhenHidden?: boolean;
+      heartbeatSeconds?: number;
+      WebSocket?: typeof WebSocket;
+    },
+  ): () => void;
 }

@@ -129,6 +129,7 @@ There are two read endpoints. Both are public and return only notifications that
 
 | Endpoint | Use it for |
 |----------|-----------|
+| `GET /ws?channels=a,b&since=…` (WebSocket) | **Live updates** in apps and pages that stay open. One connection replaces all polling; see [Real-time](#real-time-websocket). |
 | `GET /feed?channels=a,b&since=…` | **Keeping a client in sync.** One request covers up to 50 channels and returns only what changed. This is the recommended way to poll. |
 | `GET /notifications/:channel` | Browsing one channel page by page (newest or oldest first, filter by type). Good for history screens. |
 | `GET /notifications/:channel/:id` | Fetching one notification. |
@@ -168,6 +169,29 @@ Without `since` you get a **snapshot**: the newest notifications of the requeste
 
 Apply a response in this order: `cleared`, then `deleted`, then `items`. Also drop anything whose `expiresAt` has passed — expired notifications are reported in `deleted` a few minutes after they expire.
 
+### Real-time (WebSocket)
+
+Clients that stay open, such as a web page, a mobile app in the foreground or a dashboard, can receive changes the moment they happen. Connect a WebSocket to:
+
+```
+{BASE_URL}/ws?channels=my-shop,server-alerts&since=<cursor>   (use wss:// instead of https://)
+```
+
+`channels` and `since` work as in `/feed`. The server first sends one or more **sync** messages, which are the same pages `/feed` would return. After that it sends a **changes** message whenever something changes:
+
+```json
+{"type": "sync",    "data": {"items": [], "deleted": [], "cleared": []}, "meta": {"cursor": "1187", "hasMore": false, "reset": false, "missing": []}}
+{"type": "changes", "data": {"items": [ /* new or edited */ ], "deleted": [], "cleared": []}, "meta": {"cursor": "1188"}}
+```
+
+- Apply both message types exactly like `/feed`: `cleared`, then `deleted`, then `items`. While a sync message has `hasMore: true`, more sync pages follow.
+- Keep the latest `meta.cursor`. After a disconnect, reconnect with `since=<cursor>` and the first sync message will contain everything you missed. Reconnect with exponential backoff (1 s, 2 s, 4 s … up to 60 s, plus some random jitter).
+- **Heartbeat:** browsers should send the text `ping` every few minutes; the answer is `pong`. If no `pong` arrives within about 15 seconds, reconnect. Native clients can use protocol-level ping frames instead, which cost nothing.
+- Close the socket when the page is hidden or the app goes to the background, and reconnect with the cursor when it comes back.
+- Sending anything other than `ping` returns an error message. To change channels, open a new connection.
+
+**Cost:** opening a connection counts as one request. Messages the server sends you are free, and a client that stays connected all day uses only a handful of requests instead of hundreds. Errors: `426 UPGRADE_REQUIRED` for a normal HTTP request, `400` for invalid channels, `429` when rate-limited and `503 UNAVAILABLE` when too many sockets are open (poll `/feed` instead).
+
 ### GET /notifications/:channel — browse one channel
 
 | Parameter | Default | Meaning |
@@ -183,23 +207,24 @@ Pages are stable: new notifications that arrive while you page do not cause dupl
 
 A free Cloudflare account allows 100,000 Worker requests per day, and every API call counts once (the Durable Object behind it has its own, equal daily limit). Static files — the docs, the admin panel, `llms.txt`, `openapi.json` — are free and do not count. When a limit is reached, the API stops answering until 00:00 UTC, so a single badly written client can take the service down for everyone. These rules keep usage low:
 
-1. **Use `/feed`, not one request per channel.** One `/feed` call for 10 channels costs one request; ten `/notifications/:channel` calls cost ten.
-2. **Always send `since`.** A call with no changes is answered from a quick index check and returns an empty list.
-3. **Wait `meta.pollAfter` seconds** between calls (60 by default). Call again immediately only while `meta.hasMore` is `true`.
-4. **Poll only while someone can see the result.** Pause in background tabs (`document.visibilityState`), and sync when an app returns to the foreground.
-5. **Back off on errors.** On `429`, wait the number of seconds in `Retry-After`. On `5xx` or network errors, wait 1, 2, 4, 8… minutes, up to 15.
-6. **Cache on the client.** Keep notifications and the cursor in local storage, a database or a WordPress option so a restart does not mean a full reload.
+1. **Use `/ws` for clients that stay open.** One WebSocket replaces all polling for as long as the page or app is open.
+2. **Use `/feed`, not one request per channel.** One `/feed` call for 10 channels costs one request; ten `/notifications/:channel` calls cost ten.
+3. **Always send `since`.** A call with no changes is answered from a quick index check and returns an empty list.
+4. **Wait `meta.pollAfter` seconds** between calls (60 by default). Call again immediately only while `meta.hasMore` is `true`.
+5. **Poll or stay connected only while someone can see the result.** Pause in background tabs (`document.visibilityState`), and sync when an app returns to the foreground.
+6. **Back off on errors.** On `429`, wait the number of seconds in `Retry-After`. On `5xx` or network errors, wait 1, 2, 4, 8… minutes, up to 15.
+7. **Cache on the client.** Keep notifications and the cursor in local storage, a database or a WordPress option so a restart does not mean a full reload.
 
 Recommended intervals:
 
 | Client | When to sync |
 |--------|--------------|
 | WordPress plugin / server cron | Every 5–15 minutes, one `/feed` call for all its channels. |
-| Website widget | On page load, then every 60 s while the tab is visible. |
-| Mobile app | On launch and on resume; background refresh at most every 15 minutes. |
+| Website widget | WebSocket (`/ws`) while the tab is visible; the SDKs' `live()` handles this. |
+| Mobile app | WebSocket while in the foreground; in the background, a refresh through `/feed` at most every 15 minutes. |
 | AI agent / script | When it needs fresh data, and never faster than `pollAfter`. |
 
-**Budget example:** 50 WordPress sites syncing every 10 minutes (7,200 requests), 300 app users syncing a few times a day (about 2,000) and 500 notifications sent (500) add up to under 10,000 requests a day — 10% of the free limit.
+**Budget example:** 50 WordPress sites syncing every 10 minutes (7,200 requests), 300 app users opening a live connection a few times a day (about 2,000) and 500 notifications sent (500) add up to under 10,000 requests a day, which is 10% of the free limit. Those 300 users still get every notification instantly.
 
 ### Example: sync loop in JavaScript
 
@@ -349,7 +374,9 @@ Every error has the same shape:
 | `IDEMPOTENCY_CONFLICT` | 409 | An `Idempotency-Key` was reused with a different body. |
 | `PAYLOAD_TOO_LARGE` | 413 | The request body is larger than 64 KB. |
 | `UNSUPPORTED_MEDIA_TYPE` | 415 | Write requests must use `Content-Type: application/json`. |
+| `UPGRADE_REQUIRED` | 426 | `/ws` was called without a WebSocket upgrade. |
 | `RATE_LIMITED` | 429 | Too many requests or failed logins; wait `Retry-After` seconds. |
+| `UNAVAILABLE` | 503 | Too many open WebSockets; poll `/feed` or retry later. |
 | `NOT_CONFIGURED` | 503 | Panel login is disabled because no password is set. |
 | `INTERNAL_ERROR` | 500 | Unexpected failure. Retry with backoff. |
 
@@ -366,7 +393,8 @@ Every error has the same shape:
 | TTL | 60 seconds to 30 days (default 7 days) |
 | Notifications per channel | 1,000 (oldest removed first) |
 | Channels per `/feed` or `/broadcast` call | 50 |
-| Public reads | 120 per minute per IP address (best effort) |
+| Public reads and WebSocket connects | 120 per minute per IP address (best effort) |
+| Open WebSocket connections | 10,000 per deployment |
 | Failed logins | 5 per 15 minutes per IP, then a 15-minute lock |
 | Session lifetime | 12 hours |
 
@@ -378,7 +406,7 @@ If you are an automated agent using this API:
 
 1. Read [`/openapi.json`](/openapi.json) for exact schemas. The base URL is the origin you fetched this document from.
 2. **Publishing:** `POST /notify` with `Authorization: Bearer <API key>` and `Content-Type: application/json`. Prefer `"format": "text"` unless you need formatting. Always send an `Idempotency-Key` header (for example a hash of the event) so retries never create duplicates.
-3. **Reading:** use `GET /feed?channels=…` and store `meta.cursor`; pass it as `since` next time. Do not call more often than `meta.pollAfter` seconds unless `meta.hasMore` is `true`.
+3. **Reading:** if you can hold a WebSocket open, connect to `/ws?channels=…` and apply its messages. Otherwise use `GET /feed?channels=…` and store `meta.cursor`; pass it as `since` next time. Do not call more often than `meta.pollAfter` seconds unless `meta.hasMore` is `true`.
 4. **Errors:** on `400`, read `error.details` and fix the request rather than retrying it unchanged. On `429`, wait `Retry-After` seconds. On `5xx`, retry with exponential backoff.
 5. Use `bodyText` when you pass notification content to a language model or show it as plain text.
 6. Never put secrets, passwords or personal data in notifications: channels are readable by anyone who knows their name.
@@ -389,9 +417,9 @@ Official clients live in [`sdk/`](https://github.com/iprodev/CF-Notification-Man
 
 | Language | Install | Notes |
 |----------|---------|-------|
-| JavaScript / TypeScript | copy `NotificationClient.js`, or import from `https://cdn.jsdelivr.net/gh/iprodev/CF-Notification-Manager@main/sdk/javascript/NotificationClient.js` | Browsers, Node.js 18+, Deno, Bun, Workers. `watch()` pauses in hidden tabs. |
-| Dart / Flutter | `git:` dependency with `path: sdk/dart` | Pause the `watch()` stream subscription when the app goes to the background. |
-| Kotlin | copy the sources, or `gradle publishToMavenLocal` | Android and JVM. Collect `watch()` inside `repeatOnLifecycle`. |
+| JavaScript / TypeScript | copy `NotificationClient.js`, or import from `https://cdn.jsdelivr.net/gh/iprodev/CF-Notification-Manager@main/sdk/javascript/NotificationClient.js` | Browsers, Node.js 18+, Deno, Bun, Workers. `live()` for real time, `watch()` for polling. Both pause in hidden tabs. |
+| Dart / Flutter | `git:` dependency with `path: sdk/dart` | `live()` / `watch()` streams. Pause the subscription when the app goes to the background. |
+| Kotlin | copy the sources, or `gradle publishToMavenLocal` | Android and JVM. Collect `live()` inside `repeatOnLifecycle`. |
 | Python | `pip install "git+https://github.com/iprodev/CF-Notification-Manager#subdirectory=sdk/python"` | Standard library only; Python 3.9+. |
 | Go | `go get github.com/iprodev/cf-notification-manager/sdk/go@main` | Standard library only; `Watch(ctx, …)`. |
 | Rust | `cf-notifications = { git = "https://github.com/iprodev/CF-Notification-Manager" }` | async, reqwest with rustls. |
@@ -405,7 +433,7 @@ import { NotificationClient } from './NotificationClient.js';
 
 const client = new NotificationClient('{BASE_URL}');
 const sync = client.sync(['my-shop', 'server-alerts'], { state: JSON.parse(localStorage.getItem('nm') || 'null') });
-sync.watch((result) => {
+sync.live((result) => {   // WebSocket; falls back to polling where unavailable
   localStorage.setItem('nm', JSON.stringify(sync));
   render(result.notifications);
 });
@@ -415,7 +443,7 @@ Example in Flutter:
 
 ```dart
 final sync = NotificationClient('{BASE_URL}').sync(['my-shop']);
-final sub = sync.watch().listen((r) => setState(() => items = r.notifications));
+final sub = sync.live().listen((r) => setState(() => items = r.notifications));
 // AppLifecycleState.paused → sub.pause();  resumed → sub.resume();
 ```
 

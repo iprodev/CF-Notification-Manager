@@ -118,3 +118,37 @@ test('watch() calls back and stops', { skip: !BASE }, async () => {
   });
   assert.equal(result.notifications[0].title, 'Watched');
 });
+
+test('live() receives changes in real time', { skip: !BASE || typeof WebSocket !== 'function' }, async () => {
+  const admin = new NotificationClient(BASE, { apiKey: KEY });
+  const ch = uniq('jslive');
+  await admin.notify({ channel: ch, title: 'Before', body: 'x', format: 'text' });
+  const sync = new NotificationClient(BASE).sync([ch]);
+  const results = [];
+  const statuses = [];
+  let resolveNext;
+  const nextResult = () => new Promise((r) => (resolveNext = r));
+  let pending = nextResult();
+  const stop = sync.live(
+    (r) => {
+      results.push(r);
+      resolveNext(r);
+      pending = nextResult();
+    },
+    { onStatus: (s) => statuses.push(s) },
+  );
+  try {
+    const first = await pending;
+    assert.deepEqual(first.notifications.map((n) => n.title), ['Before']);
+    const waitLive = pending;
+    const n = await admin.notify({ channel: ch, title: 'Live!', body: 'y', format: 'text' });
+    const live = await waitLive;
+    assert.deepEqual(live.added.map((x) => x.id), [n.id]);
+    const waitDelete = pending;
+    await admin.deleteNotification(ch, n.id);
+    assert.deepEqual((await waitDelete).removed, [n.id]);
+    assert.ok(statuses.includes('live'));
+  } finally {
+    stop();
+  }
+});

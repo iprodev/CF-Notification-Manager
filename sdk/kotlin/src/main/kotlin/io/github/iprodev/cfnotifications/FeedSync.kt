@@ -1,11 +1,17 @@
 package io.github.iprodev.cfnotifications
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import kotlin.random.Random
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.math.max
@@ -65,16 +71,20 @@ public class FeedSync internal constructor(
         } while (page.hasMore && rounds < 50)
 
         synchronized(items) {
-            val now = System.currentTimeMillis()
-            items.values.removeAll { it.expiresAt <= now }
             pollAfter = page.pollAfter
             missing = page.missing
-
-            val added = items.values.filter { it.id !in before }
-            val updated = items.values.filter { old -> before[old.id]?.let { it.updatedAt != old.updatedAt } == true }
-            val removed = before.keys.filter { it !in items }
-            SyncResult(active(), added, updated, removed, pollAfter, missing)
+            diff(before)
         }
+    }
+
+    /** Drops expired items and describes what changed since [before]. Call with the lock held. */
+    private fun diff(before: Map<String, Notification>): SyncResult {
+        val now = System.currentTimeMillis()
+        items.values.removeAll { it.expiresAt <= now }
+        val added = items.values.filter { it.id !in before }
+        val updated = items.values.filter { old -> before[old.id]?.let { it.updatedAt != old.updatedAt } == true }
+        val removed = before.keys.filter { it !in items }
+        return SyncResult(active(), added, updated, removed, pollAfter, missing)
     }
 
     private fun apply(page: FeedResult) {
@@ -88,6 +98,65 @@ public class FeedSync internal constructor(
     private fun active(): List<Notification> {
         val now = System.currentTimeMillis()
         return items.values.filter { it.expiresAt > now }.sortedByDescending { it.createdAt }
+    }
+
+    /**
+     * Real-time version of [watch]: one WebSocket to `/ws` receives every change as it
+     * happens (one request per connection instead of one per poll). Emits after the
+     * first sync and whenever something changed; reconnects with exponential backoff
+     * and resumes from the last cursor. OkHttp sends protocol pings every minute.
+     * Collect it inside `repeatOnLifecycle` so the socket closes in the background.
+     */
+    public fun live(onError: (Throwable) -> Unit = {}, onStatus: (String) -> Unit = {}): Flow<SyncResult> = channelFlow {
+        var retry = 0
+        var first = true
+        var before: Map<String, Notification> = synchronized(items) { HashMap(items) }
+        while (currentCoroutineContext().isActive) {
+            val messages = Channel<String>(Channel.UNLIMITED)
+            onStatus("connecting")
+            val socket = client.openWebSocket(channels, synchronized(items) { cursor }, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    onStatus("live")
+                }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    messages.trySend(text)
+                }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    messages.close()
+                }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    messages.close()
+                }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    messages.close(NotificationApiException("NETWORK_ERROR", t.message ?: t.toString(), cause = t))
+                }
+            })
+            try {
+                for (text in messages) {
+                    val (type, page) = client.parseFeedMessage(text) ?: continue
+                    val result = synchronized(items) {
+                        apply(page)
+                        if (type == "sync") missing = page.missing
+                        if (type == "sync" && page.hasMore) null else diff(before).also { before = HashMap(items) }
+                    } ?: continue
+                    retry = 0
+                    if (first || result.changed) send(result)
+                    first = false
+                }
+            } catch (e: CancellationException) {
+                socket.close(1000, null)
+                throw e
+            } catch (e: Exception) {
+                onError(e)
+            } finally {
+                socket.cancel()
+            }
+            onStatus("offline")
+            val backoff = minOf(1000L shl minOf(retry, 6), 60_000L) + Random.nextLong(1000)
+            retry++
+            delay(backoff)
+        }
     }
 
     /**
