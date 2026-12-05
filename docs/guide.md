@@ -437,6 +437,8 @@ Owner links work for private channels too. `chatId` can also be `@channelusernam
 
 In groups, only administrators can change subscriptions. Messages show the type icon, the bold title, the plain-text body, the link and the channel name. A chat that blocks or removes the bot loses its self-made subscriptions; owner links stay and show the error in the panel. When a group becomes a supergroup, its links move to the new id automatically.
 
+**Telegram's limits.** Telegram lets a bot send about 30 messages per second in total, one per second to a chat, and 20 per minute to a group or channel; going over brings `429` errors and longer bans. The hub stays below these limits: at most 25 messages per second for the bot, and one per second per chat. Groups and channels get at most 20 per minute; when messages are waiting, they go out one every 3 seconds. Messages that have to wait stay in the queue for their turn, in order. When Telegram still answers `429`, the whole bot pauses for the time Telegram asks, and the message is sent again without counting as a failed attempt. So a channel with 1,000 Telegram chats takes about 40 seconds, and a burst of 50 notifications to one group takes about 2½ minutes to arrive. Browsers and apps are not slowed down by this. If a bot needs more, Telegram's paid broadcasts (enabled in @BotFather, paid in Stars) raise the limit, but this API does not use them.
+
 ### Webhooks (Discord, Slack, your server)
 
 Webhooks post every new notification on matching channels somewhere else. Only the owner (master key or panel session) manages them: they can forward private channels. Add them in the panel under **Menu → Webhooks**, or:
@@ -454,7 +456,7 @@ curl -X POST {BASE_URL}/webhooks -H "Authorization: Bearer $API_KEY" -H "Content
 
 `channels` takes names, prefixes ending in `*`, or `*` (the default); `types` limits the types (omit for all). `PATCH /webhooks/:id` changes a webhook (`"enabled": false` pauses it), `DELETE /webhooks/:id` removes it, and `POST /webhooks/:id/test` sends a test message and shows the answer.
 
-Rate limits (`429`, honouring `Retry-After`), timeouts and server errors are retried up to 5 times. A webhook that no longer exists (`404`/`410`, or `401`/`403` from Discord or Slack) is turned off at once, and any webhook is turned off after 20 rejected messages in a row. `lastError` shows why; turning it on again resets the count.
+Messages are paced to each service's limits: at most 5 per 2 seconds and 30 per minute to a Discord webhook, and one per second to a Slack webhook; the rest wait for their turn, in order. A `429` pauses that webhook for its `Retry-After` and does not count as a failure. Timeouts and server errors are retried up to 5 times. A webhook that no longer exists (`404`/`410`, or `401`/`403` from Discord or Slack) is turned off at once, and any webhook is turned off after 20 rejected messages in a row. `lastError` shows why; turning it on again resets the count.
 
 **Signed JSON.** A `json` webhook gets a `secret` (`whsec_…`) when it is created. Every request carries:
 
@@ -497,7 +499,7 @@ function verify(secret, rawBody, timestamp, signature) {
 }
 ```
 
-`sent` means the push service, Telegram or the webhook accepted the message; `removed` counts devices and subscriptions that no longer existed and were deleted; `failed` counts rejections and messages still failing after the last retry. `status` is `sending` while messages are queued or waiting for a retry. In the panel, the chart icon on a notification shows the same report.
+`sent` means the push service, Telegram or the webhook accepted the message; `removed` counts devices and subscriptions that no longer existed and were deleted; `failed` counts rejections and messages still failing after the last retry; `retrying` counts messages waiting for another attempt or for their turn under a rate limit. `status` is `sending` while messages are queued or waiting for a retry. In the panel, the chart icon on a notification shows the same report.
 
 **Opens** are reported to `POST /notifications/:channel/:id/opened` with an optional `{"source": "webpush" | "fcm" | "inbox"}` (default `inbox`). Any origin may call it, it is rate limited per IP, and private channels need a read key. The service worker reports clicks on browser notifications by itself (register it with `&opens=0` to turn that off). In apps, call `reportOpened(channel, id, source: fcm)` when the user taps a notification (both values are in the message `data`), and `reportOpened(channel, id)` when someone opens a notification in your own list. Each report is one request, so leave it out where requests are scarce.
 
@@ -704,6 +706,8 @@ Every error has the same shape:
 | Web Push subscriptions | 10,000 (`MAX_PUSH_SUBSCRIPTIONS`); 1–50 channels each |
 | Telegram subscriptions | 10,000; 50 channels per chat |
 | Push delivery | batches of up to 40 messages, about one batch per second |
+| Telegram delivery | 25 messages per second per bot; 1 per second per chat; 20 per minute per group or channel |
+| Webhook delivery | Discord: 5 per 2 seconds and 30 per minute per webhook; Slack: 1 per second |
 | Templates | 200; `vars` up to 50 values of 2,000 characters |
 | Scheduled notifications | 1,000 pending; first send within 366 days; repeats at most hourly |
 | Webhooks | 50; turned off after 20 rejected messages in a row; 10-second timeout |
@@ -810,6 +814,10 @@ Settings live in `wrangler.jsonc` under `vars`:
 | `DEFAULT_CHANNEL_VISIBILITY` | `public` | Visibility of new channels, including those created by sending to a new name. Set `private` to make every new channel private. |
 
 Secrets: `UI_PASSWORD` enables the panel login and `API_KEY` is the master key for programmatic access (scoped keys are created from it or from the panel). The optional `TELEGRAM_BOT_TOKEN` enables Telegram and `FCM_SERVICE_ACCOUNT` (the service account JSON from Firebase) enables native app push; with GitHub Actions add them as repository secrets and the Deploy workflow sets them. Both need at least 8 characters; set them with `wrangler secret put` or through the GitHub workflow, never in `wrangler.jsonc`.
+
+## Changes in version 2.4.1
+
+- Telegram messages stay within Telegram's limits (25 per second per bot, 1 per second per chat, 20 per minute per group or channel), and webhook messages within Discord's and Slack's. Messages wait for their turn instead of being rejected, and a `429` pauses sending without using up an attempt.
 
 ## Changes in version 2.4
 

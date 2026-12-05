@@ -2,6 +2,17 @@
 
 Every release on GitHub takes its notes from the section of this file with the same version. The first line of a section is the release title.
 
+## [2.4.1] - 2026-12-05
+
+Telegram and webhook rate limits
+
+### Fixed
+
+- **Telegram:** the bot now stays within Telegram's limits: at most 25 messages per second in total, one per second per chat, and 20 per minute per group or channel (one every 3 seconds while messages wait). Before, a batch could send up to 40 messages in a second and bursts to one group were not limited, so Telegram answered `429` and messages could fail.
+- **Webhooks:** at most 5 messages per 2 seconds and 30 per minute to a Discord webhook, and one per second to a Slack webhook.
+- Messages over a limit wait in the queue for their turn and keep their order. A `429` pauses the bot or webhook for as long as the service asks and no longer uses up one of the 5 attempts.
+- The delivery report counts waiting messages as `retrying`.
+
 ## [2.4.0] - 2026-12-05
 
 Webhooks and delivery reports

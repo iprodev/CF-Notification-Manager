@@ -20,6 +20,16 @@ import {
   type ServiceAccount,
 } from './fcm';
 import { Tally, type Transport } from './delivery';
+import {
+  DISCORD_RULES,
+  RateGate,
+  SLACK_RULES,
+  TELEGRAM_BOT,
+  TELEGRAM_BOT_RULES,
+  spacing,
+  telegramChatRules,
+  type Rule,
+} from './ratelimit';
 import { classifyTelegram, telegramCall, telegramText, type TelegramOutcome } from './telegram';
 import { sendWebhook, WebhookStore, type WebhookSendResult } from './webhooks';
 import { generateVapidKeys, sendWebPush, type PushOutcome, type VapidKeys } from './webpush';
@@ -179,6 +189,8 @@ export class PushService {
   private fcmTokenPending: Promise<AccessToken> | null = null;
   private vapidCache: VapidKeys | null = null;
   private readonly authCache = new Map<string, { value: string; until: number }>();
+  /** Telegram and webhook send rates. */
+  readonly gate = new RateGate();
 
   constructor(
     private readonly sql: SqlStorage,
@@ -470,8 +482,27 @@ export class PushService {
 
   /** When the alarm should run next for push work (null: nothing pending). */
   nextDueAt(now: number): number | null {
-    if (this.first('SELECT 1 AS x FROM push_jobs LIMIT 1')) return now;
-    return this.first<{ t: number | null }>('SELECT MIN(next_at) AS t FROM push_retries')?.t ?? null;
+    if (this.first("SELECT 1 AS x FROM push_jobs WHERE kind != 'telegram' LIMIT 1")) return now;
+    // Telegram work waits while the bot is at its limit or paused by Telegram.
+    const telegramFrom = this.gate.availableAt(TELEGRAM_BOT, TELEGRAM_BOT_RULES, now);
+    let due: number | null = this.first("SELECT 1 AS x FROM push_jobs WHERE kind = 'telegram' LIMIT 1")
+      ? telegramFrom
+      : null;
+    const other = this.first<{ t: number | null }>(
+      "SELECT MIN(next_at) AS t FROM push_retries WHERE kind != 'telegram'",
+    )?.t;
+    const telegram = this.first<{ t: number | null }>(
+      "SELECT MIN(next_at) AS t FROM push_retries WHERE kind = 'telegram'",
+    )?.t;
+    for (const t of [other, telegram === null || telegram === undefined ? null : Math.max(telegram, telegramFrom)]) {
+      if (t !== null && t !== undefined) due = Math.min(due ?? Infinity, t);
+    }
+    return due;
+  }
+
+  /** Telegram messages the bot may still send in this second. */
+  private telegramRoom(now: number): number {
+    return this.telegramEnabled ? this.gate.capacity(TELEGRAM_BOT, TELEGRAM_BOT_RULES[0]!, now) : 0;
   }
 
   // ─── Delivery ───────────────────────────────────────────────────────────────
@@ -482,12 +513,24 @@ export class PushService {
     const counters = { sent: 0, attempted: 0 };
     const keys = new Map<string, Principal | null>();
     const tally = new Tally();
+    this.gate.prune(now);
 
+    // Telegram messages are taken only as far as the bot's rate allows, so they wait in storage, not in a loop.
     const retries = this.all<RetryRow>(
-      'SELECT * FROM push_retries WHERE next_at <= ? ORDER BY next_at LIMIT ?',
+      "SELECT * FROM push_retries WHERE next_at <= ? AND kind != 'telegram' ORDER BY next_at LIMIT ?",
       now,
       budget,
     );
+    const telegramRetries = Math.min(budget - retries.length, this.telegramRoom(now));
+    if (telegramRetries > 0) {
+      retries.push(
+        ...this.all<RetryRow>(
+          "SELECT * FROM push_retries WHERE next_at <= ? AND kind = 'telegram' ORDER BY next_at LIMIT ?",
+          now,
+          telegramRetries,
+        ),
+      );
+    }
     for (const r of retries) this.sql.exec('DELETE FROM push_retries WHERE id = ?', r.id);
     budget -= retries.length;
     await this.parallel(retries, async (r) => {
@@ -495,16 +538,21 @@ export class PushService {
       if (!n) return;
       const visibility = this.channelVisibility([r.channel]).get(r.channel);
       if (!visibility) return;
-      await this.sendOne(r.kind as Kind, r.target, n, visibility, r.attempts, keys, now, counters, tally);
+      await this.sendOne(r.kind as Kind, r.target, n, visibility, r.attempts, keys, now, counters, tally, true);
     });
 
     while (budget > 0) {
-      const job = this.first<JobRow>('SELECT * FROM push_jobs ORDER BY id LIMIT 1');
+      const telegramRoom = this.telegramRoom(now);
+      const job = this.first<JobRow>(
+        "SELECT * FROM push_jobs WHERE kind != 'telegram' OR ? ORDER BY id LIMIT 1",
+        telegramRoom > 0 ? 1 : 0,
+      );
       if (!job) break;
+      const limit = job.kind === 'telegram' ? Math.min(budget, telegramRoom) : budget;
       const n = this.notification(job.notification_id, now);
       const visibility = this.channelVisibility([job.channel]).get(job.channel);
-      const targets = n && visibility ? this.targets(job.kind as Kind, n, job.after, budget) : [];
-      if (targets.length < budget) {
+      const targets = n && visibility ? this.targets(job.kind as Kind, n, job.after, limit) : [];
+      if (targets.length < limit) {
         this.sql.exec('DELETE FROM push_jobs WHERE id = ?', job.id);
       } else {
         this.sql.exec('UPDATE push_jobs SET after = ? WHERE id = ?', targets[targets.length - 1], job.id);
@@ -569,15 +617,20 @@ export class PushService {
     now: number,
     counters: { sent: number; attempted: number },
     tally: Tally,
+    retry = false,
   ): Promise<void> {
     let outcome: PushOutcome | TelegramOutcome;
     let transport: Transport;
     if (kind === 'webhook') {
       const hook = this.webhooks.get(target);
       if (!hook || !this.webhooks.matching(n.channel, n.type).some((w) => w.id === target)) return;
+      const rateKey = `wh:${hook.id}`;
+      const rules: Rule[] = hook.kind === 'discord' ? DISCORD_RULES : hook.kind === 'slack' ? SLACK_RULES : [];
+      if (this.waitForTurn(kind, target, n, attempts, [[rateKey, rules]], now, retry)) return;
       counters.attempted++;
       transport = 'webhook';
       const sent = (await sendWebhook(hook, n, this.fetch, now)).outcome;
+      if (this.rateLimited(kind, target, n, attempts, sent, [rateKey], now)) return;
       // A deleted webhook turns itself off; for the report it is a failed message.
       outcome = sent.status === 'gone' ? { status: 'failed', detail: sent.detail } : sent;
       const gaveUp = sent.status === 'retry' && attempts + 1 >= MAX_ATTEMPTS;
@@ -626,6 +679,12 @@ export class PushService {
       );
       // Chats that subscribed through the bot only ever get public channels.
       if (!row || !this.telegramEnabled || (visibility === 'private' && row.source !== 'admin')) return;
+      const chatKey = `tg:${target}`;
+      const gates: [string, Rule[]][] = [
+        [TELEGRAM_BOT, TELEGRAM_BOT_RULES],
+        [chatKey, telegramChatRules(target)],
+      ];
+      if (this.waitForTurn(kind, target, n, attempts, gates, now, retry)) return;
       counters.attempted++;
       transport = 'telegram';
       const res = await telegramCall(
@@ -635,6 +694,8 @@ export class PushService {
         this.fetch,
       );
       outcome = classifyTelegram(res);
+      // Flood control: Telegram asks the bot to stop sending for a while.
+      if (this.rateLimited(kind, target, n, attempts, outcome, [TELEGRAM_BOT, chatKey], now)) return;
       this.afterTelegram(row, outcome);
     }
 
@@ -655,6 +716,48 @@ export class PushService {
     } else {
       tally.add(n.id, transport, 'failed');
     }
+  }
+
+  /**
+   * Holds a message back when a rate limit would be exceeded: it waits in the retry queue for its turn
+   * (without using up an attempt). Otherwise counts it against every limit and returns false.
+   */
+  private waitForTurn(
+    kind: Kind,
+    target: string,
+    n: Notification,
+    attempts: number,
+    gates: [string, Rule[]][],
+    now: number,
+    alreadyWaiting: boolean,
+  ): boolean {
+    let at = now;
+    for (const [key, rules] of gates) at = Math.max(at, this.gate.availableAt(key, rules, now));
+    if (at > now) {
+      const [key, rules] = gates[gates.length - 1]!;
+      const gap = rules.length ? spacing(rules) : 1000;
+      this.addRetry(kind, target, n, attempts, this.gate.queue(key, at, gap, alreadyWaiting));
+      return true;
+    }
+    for (const [key] of gates) this.gate.record(key, now);
+    return false;
+  }
+
+  /** A 429 with Retry-After: pause the keys and send again then, without using up an attempt. */
+  private rateLimited(
+    kind: Kind,
+    target: string,
+    n: Notification,
+    attempts: number,
+    outcome: PushOutcome | TelegramOutcome,
+    keys: string[],
+    now: number,
+  ): boolean {
+    if (outcome.status !== 'retry' || outcome.retryAfterSeconds === undefined) return false;
+    const until = now + Math.max(1, outcome.retryAfterSeconds) * 1000;
+    for (const key of keys) this.gate.pause(key, until);
+    this.addRetry(kind, target, n, attempts, until);
+    return true;
   }
 
   /** Sends a sample message to a webhook now; the result is remembered but not counted as a failure. */

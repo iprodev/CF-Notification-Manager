@@ -86,7 +86,7 @@ export const spec = {
   openapi: '3.1.0',
   info: {
     title: 'Notification Manager API',
-    version: '2.4.0',
+    version: '2.4.1',
     description:
       'Self-hosted notification API on Cloudflare Workers. Publish with an API key; read public channels without one. ' +
       'Private channels and scoped keys (read / publish / manage, limited to channel patterns) control who can do what. ' +
@@ -1231,7 +1231,10 @@ export const spec = {
           sent: { type: 'integer', description: 'Accepted by the push service, Telegram or the webhook endpoint.' },
           failed: { type: 'integer', description: 'Rejected, or still failing after the last retry.' },
           removed: { type: 'integer', description: 'The device or subscription no longer existed and was removed.' },
-          retrying: { type: 'integer', description: 'Waiting for another attempt.' },
+          retrying: {
+            type: 'integer',
+            description: 'Waiting for another attempt, or for its turn under a rate limit.',
+          },
           opened: { type: 'integer', description: 'Opens reported for this transport.' },
         },
       },
