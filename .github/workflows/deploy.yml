@@ -6,6 +6,8 @@ name: Deploy
 #   CLOUDFLARE_ACCOUNT_ID  your Cloudflare account ID
 #   UI_PASSWORD            admin panel password (8+ characters)
 #   API_KEY                key for programmatic access (8+ characters)
+# Optional:
+#   TELEGRAM_BOT_TOKEN     token from @BotFather, enables Telegram delivery
 
 on:
   push:
@@ -24,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       READY: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' && secrets.UI_PASSWORD != '' && secrets.API_KEY != '' }}
+      HAS_TELEGRAM: ${{ secrets.TELEGRAM_BOT_TOKEN != '' }}
     steps:
       - name: Check secrets
         if: env.READY != 'true'
@@ -59,3 +62,11 @@ jobs:
         env:
           UI_PASSWORD: ${{ secrets.UI_PASSWORD }}
           API_KEY: ${{ secrets.API_KEY }}
+
+      - name: Set the Telegram bot token
+        if: env.READY == 'true' && env.HAS_TELEGRAM == 'true'
+        run: echo "$TELEGRAM_BOT_TOKEN" | npx wrangler secret put TELEGRAM_BOT_TOKEN
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

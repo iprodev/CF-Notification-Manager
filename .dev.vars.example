@@ -1,3 +1,5 @@
 # Copy to .dev.vars for local development (never commit .dev.vars).
 UI_PASSWORD=change-me-please
 API_KEY=dev-api-key-change-me
+# Optional: a bot token from @BotFather enables Telegram delivery.
+# TELEGRAM_BOT_TOKEN=123456:ABC...

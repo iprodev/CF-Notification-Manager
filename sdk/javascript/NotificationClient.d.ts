@@ -188,6 +188,24 @@ export declare class NotificationClient {
     name: string,
   ): Promise<{ channel: string; visibility: Visibility; total: number; byType: Record<NotificationType, number> }>;
 
+  /**
+   * Browsers: turns on push notifications for `channels` (replacing an earlier list). Needs
+   * push-sw.js served from your site. On iPhone/iPad only in web apps added to the Home Screen.
+   */
+  subscribePush(
+    channels: string[],
+    options?: { serviceWorker?: string; registration?: ServiceWorkerRegistration },
+  ): Promise<{ id: string; channels: string[]; missing: string[]; endpoint: string }>;
+  unsubscribePush(options?: { serviceWorker?: string; registration?: ServiceWorkerRegistration }): Promise<boolean>;
+  pushStatus(options?: {
+    serviceWorker?: string;
+  }): Promise<{ supported: boolean; permission: string; subscribed: boolean; channels: string[] }>;
+  pushConfig(): Promise<{
+    webPush: { publicKey: string };
+    telegram: { enabled: boolean; botUsername: string | null; link: string | null };
+  }>;
+  static pushSupported(): boolean;
+
   /** Master API key only. The token is returned once. */
   createKey(input: CreateKeyInput): Promise<{ key: ApiKey; token: string }>;
   listKeys(): Promise<ApiKey[]>;

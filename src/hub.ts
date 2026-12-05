@@ -1,5 +1,13 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
+  PUSH_SCHEMA,
+  PushService,
+  type PushStats,
+  type TelegramSubscription,
+  type WebPushSubscribeInput,
+  type WebPushSubscribeResult,
+} from './push/service';
+import {
   principalCanRead,
   type ApiKeyInfo,
   type Principal,
@@ -151,6 +159,8 @@ const MIGRATIONS: string[] = [
      last_used_at INTEGER,
      revoked_at INTEGER
    );`,
+  // v3: push delivery (Web Push and Telegram)
+  PUSH_SCHEMA,
 ];
 
 const KEY_TOUCH_INTERVAL_MS = 60 * 60_000;
@@ -269,6 +279,7 @@ function placeholders(n: number): string {
 export class NotificationHub extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   private changes: Change[] = [];
+  private readonly push: PushService;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -285,6 +296,20 @@ export class NotificationHub extends DurableObject<Env> {
     });
     // Heartbeats are answered by the runtime without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+    this.push = new PushService(
+      this.sql,
+      env,
+      {
+        get: (key) => {
+          const v = this.first<{ value: SqlStorageValue }>('SELECT value FROM meta WHERE key = ?', key)?.value;
+          return v === undefined || v === null ? null : String(v);
+        },
+        set: (key, value) => {
+          this.sql.exec('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', key, value);
+        },
+      },
+      (names) => this.visibilityOf(names),
+    );
   }
 
   /** Runs `fn` in a transaction, then pushes the changes it recorded to connected WebSockets. */
@@ -395,7 +420,8 @@ export class NotificationHub extends DurableObject<Env> {
     this.removeRows(victims, 'evicted', now);
   }
 
-  private async scheduleAlarm(): Promise<void> {
+  /** `pushDelayMs` spaces consecutive push batches (Telegram allows about 30 messages per second). */
+  private async scheduleAlarm(pushDelayMs = 0): Promise<void> {
     const now = Date.now();
     const nextExpiry = this.first<{ t: number | null }>('SELECT MIN(expires_at) AS t FROM notifications')?.t ?? null;
     const housekeeping =
@@ -408,8 +434,11 @@ export class NotificationHub extends DurableObject<Env> {
 
     let when: number | null = nextExpiry;
     if (housekeeping > 0) when = Math.min(when ?? Infinity, now + HOUSEKEEPING_INTERVAL_MS);
+    if (when !== null) when = Math.max(when, now + PURGE_GAP_MS);
+    // Push deliveries run as soon as they are due, in batches.
+    const pushDue = this.push.nextDueAt(now);
+    if (pushDue !== null) when = Math.min(when ?? Infinity, Math.max(pushDue, now + pushDelayMs));
     if (when === null) return;
-    when = Math.max(when, now + PURGE_GAP_MS);
 
     const current = await this.ctx.storage.getAlarm();
     if (current === null || current > when) await this.ctx.storage.setAlarm(when);
@@ -450,6 +479,7 @@ export class NotificationHub extends DurableObject<Env> {
       const removed = this.countInChannel(name);
       this.sql.exec('DELETE FROM notifications WHERE channel = ?', name);
       this.sql.exec('DELETE FROM channels WHERE name = ?', name);
+      this.push.forgetChannel(name);
       this.tombstone(name, null, 'channel_deleted', now);
       return removed;
     });
@@ -537,6 +567,7 @@ export class NotificationHub extends DurableObject<Env> {
         );
       }
 
+      this.push.enqueue(created, now);
       return { ok: true, notifications: created, replayed: false };
     });
 
@@ -1110,15 +1141,84 @@ export class NotificationHub extends DurableObject<Env> {
     }
   }
 
+  // ─── Push ───────────────────────────────────────────────────────────────────
+
+  /** VAPID public key for browsers (created on first use). */
+  async pushPublicKey(origin: string): Promise<string> {
+    this.push.rememberOrigin(origin);
+    return (await this.push.vapid()).publicKey;
+  }
+
+  async subscribeWebPush(input: WebPushSubscribeInput, origin: string): Promise<WebPushSubscribeResult> {
+    this.push.rememberOrigin(origin);
+    await this.push.vapid();
+    return this.push.subscribeWebPush(input, Date.now());
+  }
+
+  async unsubscribeWebPush(endpoint: string): Promise<boolean> {
+    return this.push.unsubscribeWebPush(endpoint);
+  }
+
+  async pushStats(): Promise<PushStats> {
+    return this.push.stats();
+  }
+
+  /** Owner link: any channel (existing or not), private ones included. */
+  async linkTelegram(channel: string, chatId: string, title: string | null): Promise<'added' | 'exists' | 'limit'> {
+    return this.push.addTelegram(channel, chatId, 'admin', title, Date.now());
+  }
+
+  /** Bot command: only existing public channels. */
+  async subscribeTelegramChat(
+    channel: string,
+    chatId: string,
+    title: string | null,
+  ): Promise<'added' | 'exists' | 'limit' | 'not_found'> {
+    const row = this.channelRow(channel);
+    if (!row || row.visibility === 'private') return 'not_found';
+    return this.push.addTelegram(channel, chatId, 'bot', title, Date.now());
+  }
+
+  async unlinkTelegram(channel: string, chatId: string): Promise<boolean> {
+    return this.push.removeTelegram(channel, chatId);
+  }
+
+  async unlinkTelegramChat(chatId: string): Promise<number> {
+    return this.push.removeTelegramChat(chatId);
+  }
+
+  async listTelegram(chatId?: string): Promise<TelegramSubscription[]> {
+    return this.push.listTelegram(chatId);
+  }
+
+  async setTelegramBot(username: string): Promise<void> {
+    this.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('telegram_bot', ?)", username);
+  }
+
+  async telegramBot(): Promise<string | null> {
+    return this.push.stats().telegram.botUsername;
+  }
+
   // ─── Housekeeping ───────────────────────────────────────────────────────────
 
   override async alarm(): Promise<void> {
-    this.purge(Date.now());
-    await this.scheduleAlarm();
+    const now = Date.now();
+    try {
+      await this.push.deliver(now);
+    } catch (err) {
+      console.error('push delivery failed', err);
+    }
+    // Push batches can run every second; the heavier housekeeping runs at most every PURGE_GAP_MS.
+    const housekeeping = now >= this.metaNumber('next_housekeeping_at');
+    this.purge(now, housekeeping);
+    if (housekeeping) {
+      this.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('next_housekeeping_at', ?)", now + PURGE_GAP_MS);
+    }
+    await this.scheduleAlarm(1000);
   }
 
   /** Removes expired data. Public so tests can drive it deterministically. */
-  purge(now: number): { expired: number } {
+  purge(now: number, housekeeping = true): { expired: number } {
     return this.mutate(() => {
       const expired = this.all<{ id: string; channel: string }>(
         'SELECT id, channel FROM notifications WHERE expires_at <= ? ORDER BY expires_at LIMIT ?',
@@ -1126,6 +1226,8 @@ export class NotificationHub extends DurableObject<Env> {
         PURGE_BATCH,
       );
       this.removeRows(expired, 'expired', now);
+      if (!housekeeping) return { expired: expired.length };
+      this.push.purge(now);
 
       const retention = Math.max(DEFAULT_TOMBSTONE_RETENTION_MS, (parseInt(this.env.MAX_TTL_SECONDS, 10) || 0) * 1000);
       const floor = this.first<{ s: number | null }>(

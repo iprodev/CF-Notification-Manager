@@ -63,6 +63,22 @@ await client.session(); // { via: 'key', scopes: ['read'], channels: ['team-*'],
 
 A request outside the key's scopes or channels throws `FORBIDDEN` (403).
 
+## Push notifications (browsers)
+
+Notifications can reach readers even when your page is closed. Copy [`push-sw.js`](push-sw.js) to the root of your site, then subscribe from a button click (browsers only allow it after a user gesture):
+
+```js
+const client = new NotificationClient(url);            // add { apiKey } with a read key for private channels
+button.onclick = async () => {
+  const { channels, missing } = await client.subscribePush(['my-shop', 'news'], { serviceWorker: '/push-sw.js' });
+};
+await client.pushStatus({ serviceWorker: '/push-sw.js' });   // { supported, permission, subscribed, channels }
+await client.unsubscribePush({ serviceWorker: '/push-sw.js' });
+NotificationClient.pushSupported();                          // false on iOS outside Home Screen web apps
+```
+
+`subscribePush` asks for permission, registers the service worker, subscribes with the deployment's VAPID key and sends the subscription to the API. Calling it again replaces the channel list. Without your own site, share `https://your-worker.workers.dev/subscribe/?channels=my-shop` instead. The deployment also serves this SDK at `/sdk/NotificationClient.js`.
+
 ## Errors
 
 All methods throw `NotificationAPIError`, which has `code`, `status`, `details` and `retryAfter`.

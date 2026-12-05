@@ -10,6 +10,8 @@ import { channelRoutes } from './routes/channels';
 import { notificationRoutes } from './routes/notifications';
 import { keyRoutes } from './routes/keys';
 import { notifyRoutes } from './routes/notify';
+import { pushRoutes } from './routes/push';
+import { telegramRoutes } from './routes/telegram';
 import type { Scope } from './types';
 
 export { NotificationHub } from './hub';
@@ -22,8 +24,9 @@ export { NotificationHub } from './hub';
  * - any: any valid token
  * - read / publish / manage: a scoped key with that scope (the master key and sessions have all)
  * - admin: only the master API key or a panel session
+ * - webhook: Telegram only (secret header)
  */
-export type RouteAuth = 'none' | 'optional' | 'any' | Scope | 'admin';
+export type RouteAuth = 'none' | 'optional' | 'any' | Scope | 'admin' | 'webhook';
 export const ROUTES: ReadonlyArray<{ method: string; path: string; auth: RouteAuth }> = [
   { method: 'GET', path: '/health', auth: 'none' },
   { method: 'POST', path: '/auth/login', auth: 'none' },
@@ -46,16 +49,30 @@ export const ROUTES: ReadonlyArray<{ method: string; path: string; auth: RouteAu
   { method: 'GET', path: '/notifications/:channel/:id', auth: 'optional' },
   { method: 'PATCH', path: '/notifications/:channel/:id', auth: 'publish' },
   { method: 'DELETE', path: '/notifications/:channel/:id', auth: 'publish' },
+  { method: 'GET', path: '/push/config', auth: 'none' },
+  { method: 'POST', path: '/push/subscriptions', auth: 'optional' },
+  { method: 'POST', path: '/push/unsubscribe', auth: 'none' },
+  { method: 'GET', path: '/push/stats', auth: 'admin' },
+  { method: 'GET', path: '/telegram', auth: 'admin' },
+  { method: 'POST', path: '/telegram/setup', auth: 'admin' },
+  { method: 'POST', path: '/telegram/subscriptions', auth: 'manage' },
+  { method: 'DELETE', path: '/telegram/subscriptions/:channel/:chatId', auth: 'manage' },
+  { method: 'POST', path: '/telegram/webhook', auth: 'webhook' },
 ];
 
-const PUBLIC_READ = /^\/(feed|ws|health|notifications\/[^/]+(\/[^/]+)?)\/?$/;
+const PUBLIC_READ = /^\/(feed|ws|health|push\/config|notifications\/[^/]+(\/[^/]+)?)\/?$/;
+/** Writes any web page may make: subscribing a browser to push notifications. */
+const PUBLIC_WRITE = /^\/push\/(subscriptions|unsubscribe)\/?$/;
 export const publicLimiter = new FixedWindowLimiter(60_000);
 
+/** Endpoints open to every origin and rate limited per IP. */
 function isPublicRead(c: AppContext): boolean {
-  if (!PUBLIC_READ.test(c.req.path)) return false;
   const method = c.req.method;
-  if (method === 'GET' || method === 'HEAD') return true;
-  return method === 'OPTIONS' && (c.req.header('access-control-request-method') ?? 'GET').toUpperCase() === 'GET';
+  const preflight =
+    method === 'OPTIONS' ? (c.req.header('access-control-request-method') ?? 'GET').toUpperCase() : null;
+  if (PUBLIC_READ.test(c.req.path)) return method === 'GET' || method === 'HEAD' || preflight === 'GET';
+  if (PUBLIC_WRITE.test(c.req.path)) return method === 'POST' || preflight === 'POST';
+  return false;
 }
 
 export const app = new Hono<AppEnv>();
@@ -109,6 +126,8 @@ app.route('/', keyRoutes);
 app.route('/', channelRoutes);
 app.route('/', notifyRoutes);
 app.route('/', notificationRoutes);
+app.route('/', pushRoutes);
+app.route('/', telegramRoutes);
 
 // 405 for known paths with an unsupported method.
 for (const path of new Set(ROUTES.map((r) => r.path))) {

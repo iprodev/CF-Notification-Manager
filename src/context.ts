@@ -19,6 +19,17 @@ export const HUB_NAME = 'main';
 /** RPC methods of the hub, typed with their plain return types. */
 export type HubClient = Pick<
   NotificationHub,
+  | 'pushPublicKey'
+  | 'subscribeWebPush'
+  | 'unsubscribeWebPush'
+  | 'pushStats'
+  | 'linkTelegram'
+  | 'subscribeTelegramChat'
+  | 'unlinkTelegram'
+  | 'unlinkTelegramChat'
+  | 'listTelegram'
+  | 'setTelegramBot'
+  | 'telegramBot'
   | 'createChannel'
   | 'listChannels'
   | 'getChannel'

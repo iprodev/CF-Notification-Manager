@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex" />
+    <meta name="theme-color" content="#4f46e5" />
+    <title>Notifications</title>
+    <link rel="manifest" href="/subscribe/manifest.webmanifest" />
+    <link rel="icon" href="/icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: #111827;
+        --muted: #6b7280;
+        --bg: #f9fafb;
+        --card: #fff;
+        --line: #e5e7eb;
+        --accent: #4f46e5;
+        --ok: #15803d;
+        --err: #b91c1c;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: #f3f4f6;
+          --muted: #9ca3af;
+          --bg: #111827;
+          --card: #1f2937;
+          --line: #374151;
+          --accent: #818cf8;
+          --ok: #4ade80;
+          --err: #f87171;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font:
+          16px/1.6 system-ui,
+          -apple-system,
+          'Segoe UI',
+          Roboto,
+          sans-serif;
+        background: var(--bg);
+        color: var(--fg);
+      }
+      main {
+        max-width: 520px;
+        margin: 0 auto;
+        padding: 40px 20px;
+      }
+      .logo {
+        width: 44px;
+        height: 44px;
+        border-radius: 12px;
+        background: var(--accent);
+        color: #fff;
+        display: grid;
+        place-items: center;
+        font-weight: 700;
+        font-size: 20px;
+      }
+      h1 {
+        margin: 18px 0 6px;
+        font-size: 24px;
+        letter-spacing: -0.02em;
+      }
+      p {
+        margin: 0 0 16px;
+      }
+      .muted {
+        color: var(--muted);
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 16px;
+        margin: 16px 0;
+      }
+      label.ch {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 6px 0;
+        font-weight: 500;
+      }
+      input[type='checkbox'] {
+        width: 18px;
+        height: 18px;
+        accent-color: var(--accent);
+      }
+      button {
+        font: inherit;
+        font-weight: 600;
+        border: 0;
+        border-radius: 10px;
+        padding: 12px 18px;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        color: #fff;
+        width: 100%;
+      }
+      button.link {
+        background: none;
+        color: var(--muted);
+        padding: 8px 0;
+        text-decoration: underline;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      #status {
+        min-height: 1.6em;
+        margin-top: 12px;
+        font-size: 15px;
+      }
+      #status.ok {
+        color: var(--ok);
+      }
+      #status.err {
+        color: var(--err);
+      }
+      .hint {
+        font-size: 14px;
+        border-left: 3px solid var(--accent);
+        padding-left: 12px;
+      }
+      a {
+        color: var(--accent);
+      }
+      ul.tg {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      ul.tg li {
+        padding: 4px 0;
+      }
+      [hidden] {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="logo" aria-hidden="true">N</div>
+      <h1>Notifications</h1>
+      <p class="muted">Get notifications from these channels on this device, even when this page is closed.</p>
+
+      <div id="none" class="card" hidden>
+        <p>No channels were given. Open this page with the channels in the address, for example:</p>
+        <p><code id="example"></code></p>
+      </div>
+
+      <section id="push" hidden>
+        <div class="card" id="channels"></div>
+        <p id="ios" class="hint" hidden>
+          On iPhone and iPad, notifications work only from the Home Screen: tap <strong>Share</strong> →
+          <strong>Add to Home Screen</strong>, open the new icon, and tap the button there.
+        </p>
+        <p id="unsupported" class="hint" hidden>This browser cannot receive push notifications.</p>
+        <button id="enable" class="primary" type="button">Turn on notifications</button>
+        <button id="disable" class="link" type="button" hidden>Turn off notifications on this device</button>
+        <div id="status" role="status" aria-live="polite"></div>
+      </section>
+
+      <section id="telegram" class="card" hidden>
+        <p><strong>Prefer Telegram?</strong> Open the bot and press Start:</p>
+        <ul class="tg" id="tg-links"></ul>
+      </section>
+    </main>
+    <script type="module" src="/subscribe/subscribe.js"></script>
+  </body>
+</html>

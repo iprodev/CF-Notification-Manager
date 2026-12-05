@@ -21,7 +21,7 @@
  *                    { idempotencyKey: 'order-1042' });
  */
 
-export const SDK_VERSION = '2.1.0';
+export const SDK_VERSION = '2.2.0';
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
@@ -233,6 +233,102 @@ export class NotificationClient {
   /** @returns {Promise<{ channel: string, total: number, byType: Record<NotificationType, number> }>} */
   async getChannelStats(name) {
     return (await this._request('GET', `/channels/${enc(name)}/stats`, undefined, { auth: true })).data;
+  }
+
+  // ─── Push notifications (browsers) ─────────────────────────────────────────
+
+  /**
+   * Turns on push notifications for `channels` in this browser (replacing any earlier list).
+   * Notifications then arrive even when the page is closed. Asks for permission, registers
+   * the service worker (`push-sw.js` from this SDK, served from your site) and sends the
+   * subscription to the API. Private channels need an apiKey with read access.
+   * iPhone and iPad support this only for web apps added to the Home Screen.
+   *
+   * @param {string[]} channels
+   * @param {{ serviceWorker?: string, registration?: ServiceWorkerRegistration }} [opts]
+   *   serviceWorker: URL of push-sw.js on your site (default '/push-sw.js').
+   * @returns {Promise<{ id: string, channels: string[], missing: string[], endpoint: string }>}
+   */
+  async subscribePush(channels, { serviceWorker = '/push-sw.js', registration } = {}) {
+    if (!NotificationClient.pushSupported()) {
+      throw new NotificationAPIError('UNSUPPORTED', 'This browser does not support push notifications here');
+    }
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') {
+      throw new NotificationAPIError('PERMISSION_DENIED', 'Notifications are blocked for this site');
+    }
+    const { publicKey } = (await this.pushConfig()).webPush;
+    const reg = registration ?? (await this._registerWorker(serviceWorker));
+    let sub = await reg.pushManager.getSubscription();
+    if (sub && !sameKey(sub.options?.applicationServerKey, publicKey)) {
+      await sub.unsubscribe(); // made for another server
+      sub = null;
+    }
+    sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64Url(publicKey) });
+    const { data, meta } = await this._request('POST', '/push/subscriptions', { subscription: sub.toJSON(), channels });
+    await savePushState({ channels: data.channels, publicKey, token: this._apiKey ?? null });
+    return { id: data.id, channels: data.channels, missing: meta?.missing ?? [], endpoint: sub.endpoint };
+  }
+
+  /**
+   * Turns push notifications off in this browser.
+   * @param {{ serviceWorker?: string, registration?: ServiceWorkerRegistration }} [opts]
+   * @returns {Promise<boolean>} false when this browser was not subscribed
+   */
+  async unsubscribePush({ serviceWorker = '/push-sw.js', registration } = {}) {
+    if (!NotificationClient.pushSupported()) return false;
+    const reg = registration ?? (await navigator.serviceWorker.getRegistration(new URL(serviceWorker, location.href).href));
+    const sub = await reg?.pushManager.getSubscription();
+    if (!sub) return false;
+    await this._request('POST', '/push/unsubscribe', { endpoint: sub.endpoint }).catch(() => {});
+    await sub.unsubscribe();
+    await savePushState(null);
+    return true;
+  }
+
+  /**
+   * Whether this browser can receive push notifications and is subscribed.
+   * @param {{ serviceWorker?: string }} [opts]
+   * @returns {Promise<{ supported: boolean, permission: string, subscribed: boolean, channels: string[] }>}
+   */
+  async pushStatus({ serviceWorker = '/push-sw.js' } = {}) {
+    if (!NotificationClient.pushSupported()) {
+      return { supported: false, permission: 'unsupported', subscribed: false, channels: [] };
+    }
+    const reg = await navigator.serviceWorker.getRegistration(new URL(serviceWorker, location.href).href);
+    const sub = await reg?.pushManager.getSubscription();
+    const state = sub ? await loadPushState() : null;
+    return { supported: true, permission: Notification.permission, subscribed: Boolean(sub), channels: state?.channels ?? [] };
+  }
+
+  /** VAPID public key and Telegram bot of this deployment. */
+  async pushConfig() {
+    return (await this._request('GET', '/push/config')).data;
+  }
+
+  /** True where the Push API is available (on iOS: only in web apps added to the Home Screen). */
+  static pushSupported() {
+    return (
+      typeof navigator !== 'undefined' &&
+      'serviceWorker' in navigator &&
+      typeof window !== 'undefined' &&
+      'PushManager' in window &&
+      typeof Notification !== 'undefined'
+    );
+  }
+
+  async _registerWorker(url) {
+    const script = new URL(url, location.href);
+    script.searchParams.set('api', this._baseUrl);
+    const reg = await navigator.serviceWorker.register(script.href);
+    const worker = reg.installing ?? reg.waiting ?? reg.active;
+    if (worker && worker.state !== 'activated') {
+      await new Promise((resolve) => {
+        worker.addEventListener('statechange', () => worker.state === 'activated' && resolve());
+        setTimeout(resolve, 10_000);
+      });
+    }
+    return reg;
   }
 
   // ─── API keys (master API key only) ────────────────────────────────────────
@@ -656,6 +752,36 @@ function sameChannels(a, b) {
   if (!Array.isArray(a) || a.length !== b.length) return false;
   const sorted = [...a].sort();
   return sorted.every((c, i) => c === b[i]);
+}
+
+function fromBase64Url(value) {
+  const b64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+function sameKey(buffer, publicKey) {
+  if (!buffer) return true;
+  const a = new Uint8Array(buffer);
+  const b = fromBase64Url(publicKey);
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+// The service worker reads this to subscribe again when the browser replaces a subscription.
+const PUSH_CACHE = 'nm-push';
+const PUSH_STATE_URL = '/__nm-push-state';
+
+async function savePushState(state) {
+  if (typeof caches === 'undefined') return;
+  const cache = await caches.open(PUSH_CACHE);
+  if (state) await cache.put(PUSH_STATE_URL, new Response(JSON.stringify(state)));
+  else await cache.delete(PUSH_STATE_URL);
+}
+
+async function loadPushState() {
+  if (typeof caches === 'undefined') return null;
+  const res = await (await caches.open(PUSH_CACHE)).match(PUSH_STATE_URL);
+  return res ? res.json() : null;
 }
 
 function retryAfter(response) {

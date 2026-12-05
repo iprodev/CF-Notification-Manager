@@ -1,10 +1,11 @@
 # Notification Manager API
 
-A self-hosted notification service that runs on Cloudflare Workers. You publish notifications to **channels** with an API key. Websites, apps, WordPress plugins, scripts and AI agents read public channels without credentials, read private channels with a read-only key, and keep in sync with a single efficient request.
+A self-hosted notification service that runs on Cloudflare Workers. You publish notifications to **channels** with an API key. Websites, apps, WordPress plugins, scripts and AI agents read public channels without credentials, read private channels with a read-only key, and keep in sync with a single efficient request. New notifications can also be **pushed** to browsers and phones (Web Push) and to **Telegram** chats.
 
 - **Base URL:** `{BASE_URL}` — every path below is relative to it.
 - **Machine-readable:** [`/openapi.json`](/openapi.json) (OpenAPI 3.1), [`/llms.txt`](/llms.txt) and [`/llms-full.txt`](/llms-full.txt).
 - **Admin panel:** [`/admin/`](/admin/)
+- **Subscribe page:** [`/subscribe/?channels=…`](/subscribe/) — readers turn on push notifications for channels.
 
 ## Concepts
 
@@ -15,6 +16,7 @@ A self-hosted notification service that runs on Cloudflare Workers. You publish 
 | TTL | Every notification expires. The default is 7 days; the minimum is 60 seconds; the maximum is 30 days (configurable). Expired notifications disappear from all responses. |
 | Feed cursor | A number returned by `GET /feed`. Send it back as `since` to receive only what changed. |
 | Visibility | A **public** channel can be read by anyone who knows its name. A **private** channel can only be read with a key that has read access to it. |
+| Push | Delivery of each new notification to subscribed browsers (Web Push) and Telegram chats, even when no app is open. |
 | Scoped key | A key (`nmk_…`) you create for one app or server, limited to some permissions (`read`, `publish`, `manage`) and some channels. Revocable at any time. |
 
 **Who can do what:** reading a public channel needs no token. Reading a private channel and everything that changes data needs `Authorization: Bearer <token>`. See [Access control](#access-control).
@@ -269,6 +271,92 @@ Clients that stay open, such as a web page, a mobile app in the foreground or a 
 
 Pages are stable: new notifications that arrive while you page do not cause duplicates or gaps. The response is `{ "data": [ …notifications ], "meta": { "count", "cursor", "hasMore" } }`; there is no `cursor` on the last page.
 
+## Push notifications
+
+Every new notification can also be delivered to **browsers** (Web Push: desktop, Android, and iPhone/iPad web apps added to the Home Screen) and to **Telegram** chats. Readers then get it even when no page or app is open. Only new notifications are pushed; edits and deletions are not.
+
+Delivery starts within a second of publishing and runs in batches of up to 40 messages per second. Each batch is one Durable Object request, and the messages themselves do not count as Worker requests: a notification to 1,000 subscribers costs about 25 requests in total. `MAX_PUSH_SUBSCRIPTIONS` caps how many browsers can subscribe, and with it the cost of each notification; subscriptions that push services report as gone are removed at the first delivery attempt.
+
+### Web Push
+
+**The quickest way** needs no code: share a link to the subscribe page of your deployment.
+
+```
+{BASE_URL}/subscribe/?channels=my-shop,news
+```
+
+The reader taps **Turn on notifications** and allows them. On iPhone and iPad (iOS 16.4 or later), Apple only allows push in web apps added to the Home Screen; the page explains this to the reader (**Share → Add to Home Screen**, then open it from the icon). If Telegram is set up, the page also links to the bot.
+
+**You, the owner,** can turn on push for any channels, private ones included, in the admin panel under **Push → This device**. On a phone, add the panel to the Home Screen first.
+
+**On your own website,** use the JavaScript SDK:
+
+1. Copy [`push-sw.js`](https://github.com/iprodev/CF-Notification-Manager/blob/main/sdk/javascript/push-sw.js) to your site's root (the deployment also serves it at `{BASE_URL}/sdk/push-sw.js`). It shows the notifications and opens their `url` when clicked.
+2. Subscribe from a button click:
+
+```js
+import { NotificationClient } from '{BASE_URL}/sdk/NotificationClient.js';
+
+const client = new NotificationClient('{BASE_URL}');
+button.onclick = async () => {
+  const { missing } = await client.subscribePush(['my-shop', 'news'], { serviceWorker: '/push-sw.js' });
+};
+// later: await client.unsubscribePush({ serviceWorker: '/push-sw.js' });
+```
+
+**The API underneath** works from any origin:
+
+| Request | What it does |
+|---------|--------------|
+| `GET /push/config` | `webPush.publicKey` for `pushManager.subscribe({ applicationServerKey })`, and the Telegram bot link. |
+| `POST /push/subscriptions` | `{ "subscription": <PushSubscription.toJSON()>, "channels": ["a", "b"] }`. Subscribes the browser to 1–50 channels, replacing its earlier list. Returns `201` with `meta.missing`: channels that do not exist yet or that the token cannot read. |
+| `POST /push/unsubscribe` | `{ "endpoint": "…" }`. The endpoint URL is secret, so it is the only proof needed. |
+| `GET /push/stats` | Subscribers per channel and pending deliveries (master key or panel session). |
+
+The service worker receives this JSON in the `push` event:
+
+```json
+{ "id": "…", "channel": "my-shop", "title": "New order", "body": "Order #1042 was placed", "type": "success", "url": "https://…", "createdAt": 1767225600000 }
+```
+
+`body` is the plain-text version, cut to about 1,500 characters. `warning` and `error` notifications are sent with high urgency, and push services keep each message no longer than the notification lives.
+
+How it behaves:
+
+- **Private channels:** subscribe with a token that can read them (`Authorization: Bearer <read key>`). Access is checked again at every delivery, so revoking the key or making a channel private stops the messages. Subscriptions made from the admin panel receive every channel they chose.
+- **Encryption and keys:** messages are encrypted for each browser (RFC 8291) and signed with VAPID keys that the deployment creates and stores on first use. Nothing needs to be configured. `PUSH_CONTACT` (a `mailto:` or `https:` URL) is sent to push services as the contact; it defaults to the deployment's URL.
+- **Clean-up:** a subscription that the push service reports as gone (404 or 410), or that is rejected five times in a row, is removed. Busy services (429 or 5xx) are retried up to five times, honouring `Retry-After`.
+- **Push services:** only endpoints of Google (FCM), Mozilla, Apple and Microsoft are accepted. Add others with `PUSH_ALLOWED_HOSTS`.
+
+### Telegram
+
+**Set up once:**
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
+2. Add it as the `TELEGRAM_BOT_TOKEN` secret: a repository secret if you deploy with GitHub Actions, or `npx wrangler secret put TELEGRAM_BOT_TOKEN`. Deploy again.
+3. In the admin panel, open **Push → Telegram → Connect bot** (or call `POST /telegram/setup`). This registers the webhook and the bot's command menu.
+
+**Send a channel to a group, channel or person:** add the bot to the group or channel (as an administrator for channels), send `/id` there, and link the number in **Push → Telegram**, or:
+
+```bash
+curl -X POST {BASE_URL}/telegram/subscriptions -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"channel": "server-alerts", "chatId": "-1001234567890"}'
+```
+
+Owner links work for private channels too. `chatId` can also be `@channelusername`. `DELETE /telegram/subscriptions/:channel/:chatId` removes a link and `GET /telegram` lists them all.
+
+**Readers subscribe themselves** to public channels by opening `https://t.me/<bot>?start=<channel>` and pressing **Start**, or with commands:
+
+| Command | Does |
+|---------|------|
+| `/subscribe <channel>` | Receive a public channel in this chat. |
+| `/unsubscribe <channel>` | Stop it. |
+| `/list` | Channels this chat receives. |
+| `/stop` | Stop everything. |
+| `/id` | Show the chat id. |
+
+In groups, only administrators can change subscriptions. Messages show the type icon, the bold title, the plain-text body, the link and the channel name. A chat that blocks or removes the bot loses its self-made subscriptions; owner links stay and show the error in the panel. When a group becomes a supergroup, its links move to the new id automatically.
+
 ## Efficient use
 
 A free Cloudflare account allows 100,000 Worker requests per day, and every API call counts once (the Durable Object behind it has its own, equal daily limit). Static files — the docs, the admin panel, `llms.txt`, `openapi.json` — are free and do not count. When a limit is reached, the API stops answering until 00:00 UTC, so a single badly written client can take the service down for everyone. These rules keep usage low:
@@ -446,8 +534,8 @@ Every error has the same shape:
 | `UNSUPPORTED_MEDIA_TYPE` | 415 | Write requests must use `Content-Type: application/json`. |
 | `UPGRADE_REQUIRED` | 426 | `/ws` was called without a WebSocket upgrade. |
 | `RATE_LIMITED` | 429 | Too many requests or failed logins; wait `Retry-After` seconds. |
-| `UNAVAILABLE` | 503 | Too many open WebSockets; poll `/feed` or retry later. |
-| `NOT_CONFIGURED` | 503 | Panel login is disabled because no password is set. |
+| `UNAVAILABLE` | 503 | Too many open WebSockets (poll `/feed` or retry later), or `MAX_PUSH_SUBSCRIPTIONS` reached. |
+| `NOT_CONFIGURED` | 503 | Panel login is disabled because no password is set, or Telegram is used without `TELEGRAM_BOT_TOKEN`. |
 | `INTERNAL_ERROR` | 500 | Unexpected failure. Retry with backoff. |
 
 ## Limits
@@ -469,6 +557,9 @@ Every error has the same shape:
 | Session lifetime | 12 hours |
 | Scoped keys | 1,000 active; 1–50 channel patterns each; expiry up to 3,650 days |
 | Revoked key reaching writes | up to 60 seconds (reads: immediately) |
+| Web Push subscriptions | 10,000 (`MAX_PUSH_SUBSCRIPTIONS`); 1–50 channels each |
+| Telegram subscriptions | 10,000; 50 channels per chat |
+| Push delivery | batches of up to 40 messages, about one batch per second |
 
 Cloudflare's own free-plan limits apply on top: 100,000 Worker requests, 100,000 Durable Object requests, 5 million SQLite rows read and 100,000 rows written per day. See [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) and [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/).
 
@@ -482,6 +573,7 @@ If you are an automated agent using this API:
 4. **Errors:** on `400`, read `error.details` and fix the request rather than retrying it unchanged. `401` means the token is wrong, expired or revoked and `403` means it lacks a scope or channel: neither goes away by retrying. On `429`, wait `Retry-After` seconds. On `5xx`, retry with exponential backoff.
 5. Use `bodyText` when you pass notification content to a language model or show it as plain text.
 6. Never put secrets or passwords in notifications. Public channels are readable by anyone who knows their name; use private channels for anything else. `GET /auth/session` tells you what your key may do.
+7. To alert people rather than programs, publish normally: subscribers get it through Web Push and Telegram without extra calls.
 
 ## Client SDKs
 
@@ -563,9 +655,19 @@ Settings live in `wrangler.jsonc` under `vars`:
 | `MIN_POLL_INTERVAL_SECONDS` | `60` | Value of `meta.pollAfter`. Raise it to save requests. |
 | `PUBLIC_RATE_LIMIT_PER_MINUTE` | `120` | Public reads per IP per minute. |
 | `ADMIN_CORS_ORIGINS` | empty | Comma-separated origins allowed to call write endpoints from a browser. Empty means same-origin only. Public reads always allow every origin. |
+| `PUSH_CONTACT` | empty | Contact sent to push services: a `mailto:` or `https:` URL. Empty uses the deployment's URL. |
+| `MAX_PUSH_SUBSCRIPTIONS` | `10000` | Maximum browsers subscribed to Web Push. |
+| `PUSH_ALLOWED_HOSTS` | empty | Extra push service hosts, comma-separated (a leading `.` allows subdomains). |
 | `DEFAULT_CHANNEL_VISIBILITY` | `public` | Visibility of new channels, including those created by sending to a new name. Set `private` to make every new channel private. |
 
-Secrets: `UI_PASSWORD` enables the panel login and `API_KEY` is the master key for programmatic access (scoped keys are created from it or from the panel). Both need at least 8 characters; set them with `wrangler secret put` or through the GitHub workflow, never in `wrangler.jsonc`.
+Secrets: `UI_PASSWORD` enables the panel login and `API_KEY` is the master key for programmatic access (scoped keys are created from it or from the panel). The optional `TELEGRAM_BOT_TOKEN` enables Telegram; with GitHub Actions add it as a repository secret and the Deploy workflow sets it. Both need at least 8 characters; set them with `wrangler secret put` or through the GitHub workflow, never in `wrangler.jsonc`.
+
+## Changes in version 2.2
+
+- **Web Push** to browsers and phones: `GET /push/config`, `POST /push/subscriptions`, `POST /push/unsubscribe`, `GET /push/stats`, a public subscribe page at `/subscribe/`, the service worker `push-sw.js`, and `subscribePush()` in the JavaScript SDK. VAPID keys are created automatically.
+- **Telegram:** owner links (`/telegram/subscriptions`), bot commands for readers, `POST /telegram/setup`.
+- The admin panel has a **Push** page and can be added to the Home Screen.
+- New settings `PUSH_CONTACT`, `MAX_PUSH_SUBSCRIPTIONS`, `PUSH_ALLOWED_HOSTS` and the optional secret `TELEGRAM_BOT_TOKEN`.
 
 ## Changes in version 2.1
 
