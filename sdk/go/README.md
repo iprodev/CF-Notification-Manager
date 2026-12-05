@@ -59,3 +59,17 @@ info, err := reader.Session(ctx) // info.Scopes, info.Channels
 ```
 
 Outside the key's scopes or channels you get an `*APIError` with code `FORBIDDEN` (403).
+
+## Templates and scheduling
+
+```go
+admin.PutTemplate(ctx, "order-shipped", cfnotifications.TemplateInput{Title: "Order {{orderId}} shipped", Body: "Hi {{name|there}}", Format: "text"})
+admin.Notify(ctx, cfnotifications.NotifyInput{Channel: "my-shop", Template: "order-shipped",
+	Vars: map[string]interface{}{"orderId": 1042}}, nil)
+
+s, err := admin.Schedule(ctx, cfnotifications.ScheduleInput{
+	Channel: "team", Title: "Stand-up", Body: "In 10 minutes", SendAt: first,
+	Repeat: &cfnotifications.Repeat{Every: "day", Timezone: "Europe/Stockholm", Count: 30},
+}, nil)
+admin.CancelScheduled(ctx, s.ID)
+```

@@ -1,6 +1,6 @@
 # Notification Manager API
 
-A self-hosted notification service that runs on Cloudflare Workers. You publish notifications to **channels** with an API key. Websites, apps, WordPress plugins, scripts and AI agents read public channels without credentials, read private channels with a read-only key, and keep in sync with a single efficient request. New notifications can also be **pushed** to browsers and phones (Web Push) and to **Telegram** chats.
+A self-hosted notification service that runs on Cloudflare Workers. You publish notifications to **channels** with an API key. Websites, apps, WordPress plugins, scripts and AI agents read public channels without credentials, read private channels with a read-only key, and keep in sync with a single efficient request. New notifications can also be **pushed** to browsers and phones (Web Push), native apps (FCM) and **Telegram** chats, sent **later or on a repeating schedule**, and built from **templates** with variables.
 
 - **Base URL:** `{BASE_URL}` — every path below is relative to it.
 - **Machine-readable:** [`/openapi.json`](/openapi.json) (OpenAPI 3.1), [`/llms.txt`](/llms.txt) and [`/llms-full.txt`](/llms-full.txt).
@@ -16,7 +16,9 @@ A self-hosted notification service that runs on Cloudflare Workers. You publish 
 | TTL | Every notification expires. The default is 7 days; the minimum is 60 seconds; the maximum is 30 days (configurable). Expired notifications disappear from all responses. |
 | Feed cursor | A number returned by `GET /feed`. Send it back as `since` to receive only what changed. |
 | Visibility | A **public** channel can be read by anyone who knows its name. A **private** channel can only be read with a key that has read access to it. |
-| Push | Delivery of each new notification to subscribed browsers (Web Push) and Telegram chats, even when no app is open. |
+| Push | Delivery of each new notification to subscribed browsers (Web Push), native apps (FCM) and Telegram chats, even when no app is open. |
+| Template | Stored title, body, link and type with `{{variables}}`, filled in when sending. |
+| Scheduled notification | A notification published later, once or every hour, day, week or month. |
 | Scoped key | A key (`nmk_…`) you create for one app or server, limited to some permissions (`read`, `publish`, `manage`) and some channels. Revocable at any time. |
 
 **Who can do what:** reading a public channel needs no token. Reading a private channel and everything that changes data needs `Authorization: Bearer <token>`. See [Access control](#access-control).
@@ -190,6 +192,59 @@ Same fields as `/notify`, but instead of `channel` send **either** `channels` (1
 
 Response: `{ "sent": 2, "channels": ["shop-a", "shop-b"], "notifications": [{ "channel": "shop-a", "id": "…" }, …] }`.
 
+### Templates
+
+Store content you send often, with `{{placeholders}}`, and fill it in when sending:
+
+```bash
+curl -X PUT {BASE_URL}/templates/order-shipped -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"title": "Order {{orderId}} shipped", "body": "Hi {{name|there}}, your order is on its way.", "format": "text", "type": "success", "url": "https://shop.example/orders/{{orderId}}"}'
+
+curl -X POST {BASE_URL}/notify -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"channel": "my-shop", "template": "order-shipped", "vars": {"orderId": 1042}}'
+# → title "Order 1042 shipped", body "Hi there, your order is on its way."
+```
+
+- `{{name}}` must be given in `vars`; `{{name|fallback}}` uses the fallback when it is not. A missing value is a `400` whose `details` name it (`vars.orderId`).
+- Values are HTML-escaped in HTML bodies and URL-encoded in `url`, so they cannot inject markup or break links. The result is sanitized like any other notification.
+- Fields sent with the request (`title`, `body`, `type`, `url`, `ttl`, …) override the template's; `data` is merged.
+- `vars` also works without a template, for placeholders written directly in `title`, `body` or `url`.
+- `/broadcast` and `/scheduled` accept `template` and `vars` too.
+
+| Request | Who | What it does |
+|---------|-----|--------------|
+| `PUT /templates/:name` | master key, session, or a `manage` key for `*` | Create or replace. Returns the template with the `variables` it uses. |
+| `GET /templates`, `GET /templates/:name` | `publish` | List or read templates. |
+| `DELETE /templates/:name` | as for `PUT` | Delete one. |
+
+Templates are shared by all channels, which is why changing them needs access to every channel. Edits reach every Worker instance within 30 seconds.
+
+### Scheduled and recurring notifications
+
+`POST /scheduled` publishes a notification later, once or repeatedly. Give `channel`, `channels` or `"all": true`, the content (or a template), `sendAt` and an optional `repeat`:
+
+```bash
+curl -X POST {BASE_URL}/scheduled -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"channel": "team", "title": "Stand-up in 10 minutes", "body": "Daily stand-up at 09:30", "format": "text",
+       "sendAt": "2026-12-07T09:20:00+01:00",
+       "repeat": {"every": "day", "timezone": "Europe/Stockholm", "count": 30}}'
+```
+
+| Field | Meaning |
+|-------|---------|
+| `sendAt` | First send: Unix milliseconds or ISO 8601 with an offset. At most 366 days ahead. |
+| `repeat.every` | `hour`, `day`, `week` or `month`. |
+| `repeat.interval` | Every N units (default 1): `{"every": "week", "interval": 2}` is every other week. |
+| `repeat.timezone` | IANA zone (default `UTC`). Days, weeks and months keep the same local time across daylight saving changes; the 31st becomes the last day of shorter months. |
+| `repeat.count` / `repeat.until` | Stop after this many sends, or after this time. Without either, it repeats until cancelled. |
+
+- The content is prepared, and templates filled in, when you schedule. Each send creates a normal notification, so feeds, WebSockets and push all work as usual.
+- Notifications are published within about a second of their time. If the deployment was unavailable, missed repeats are skipped and the next one is kept.
+- `"all": true` means every channel the caller may publish to at the time of each send.
+- A schedule belongs to the key that created it. Revoking that key (or its expiry) cancels the schedule at its next send, and channels the key may no longer publish to are skipped.
+- `GET /scheduled` lists pending schedules, next first. A scoped key sees the ones it created and those whose channels it may all publish to. `GET /scheduled/:id` reads one, and `DELETE /scheduled/:id` cancels it with all its repeats. `Idempotency-Key` works as for `/notify`.
+- In the admin panel: **+ Send → Later**, and **Menu → Scheduled** to see or cancel them.
+
 ## Reading notifications
 
 Public channels need no token. Private channels need a token with read access (see [Access control](#access-control)); without it they behave as if they did not exist. Every read endpoint returns only notifications that have not expired.
@@ -327,6 +382,29 @@ How it behaves:
 - **Encryption and keys:** messages are encrypted for each browser (RFC 8291) and signed with VAPID keys that the deployment creates and stores on first use. Nothing needs to be configured. `PUSH_CONTACT` (a `mailto:` or `https:` URL) is sent to push services as the contact; it defaults to the deployment's URL.
 - **Clean-up:** a subscription that the push service reports as gone (404 or 410), or that is rejected five times in a row, is removed. Busy services (429 or 5xx) are retried up to five times, honouring `Retry-After`.
 - **Push services:** only endpoints of Google (FCM), Mozilla, Apple and Microsoft are accepted. Add others with `PUSH_ALLOWED_HOSTS`.
+
+### Native apps (FCM)
+
+Android, iOS and Flutter apps receive pushes through Firebase Cloud Messaging.
+
+**Set up once:**
+
+1. In the [Firebase console](https://console.firebase.google.com/), create a project (or use your app's), add your Android and iOS apps, and for iOS upload your APNs key under **Project settings → Cloud Messaging**.
+2. Under **Project settings → Service accounts**, generate a new private key. This downloads a JSON file.
+3. Store the whole JSON as the `FCM_SERVICE_ACCOUNT` secret: a repository secret if you deploy with GitHub Actions, or `npx wrangler secret put FCM_SERVICE_ACCOUNT` and paste it. Deploy again.
+
+**In the app,** get the registration token from Firebase and register it at every start and whenever it changes. With Flutter and the Dart SDK:
+
+```dart
+final client = NotificationClient('{BASE_URL}');               // add apiKey: a read key, for private channels
+final token = await FirebaseMessaging.instance.getToken();
+if (token != null) await client.registerDevice(token, ['my-shop'], platform: DevicePlatform.android);
+FirebaseMessaging.instance.onTokenRefresh.listen((t) => client.registerDevice(t, ['my-shop'], platform: DevicePlatform.android));
+```
+
+Or with the API: `POST /push/devices` `{ "token": "…", "platform": "android" | "ios" | "web", "channels": ["my-shop"] }`; `POST /push/devices/unregister` `{ "token": "…" }` removes it (for example on sign-out).
+
+Each message has a visible `notification` (title and plain-text body) and `data` with `id`, `channel`, `type`, `url` and `createdAt` as strings, so the app can open the right screen. `warning` and `error` are sent with high priority. Access rules, retries and clean-up are the same as for Web Push: an unregistered token is removed at once.
 
 ### Telegram
 
@@ -535,7 +613,7 @@ Every error has the same shape:
 | `UPGRADE_REQUIRED` | 426 | `/ws` was called without a WebSocket upgrade. |
 | `RATE_LIMITED` | 429 | Too many requests or failed logins; wait `Retry-After` seconds. |
 | `UNAVAILABLE` | 503 | Too many open WebSockets (poll `/feed` or retry later), or `MAX_PUSH_SUBSCRIPTIONS` reached. |
-| `NOT_CONFIGURED` | 503 | Panel login is disabled because no password is set, or Telegram is used without `TELEGRAM_BOT_TOKEN`. |
+| `NOT_CONFIGURED` | 503 | Panel login is disabled because no password is set, or Telegram or FCM is used without its secret (`TELEGRAM_BOT_TOKEN`, `FCM_SERVICE_ACCOUNT`). |
 | `INTERNAL_ERROR` | 500 | Unexpected failure. Retry with backoff. |
 
 ## Limits
@@ -560,6 +638,8 @@ Every error has the same shape:
 | Web Push subscriptions | 10,000 (`MAX_PUSH_SUBSCRIPTIONS`); 1–50 channels each |
 | Telegram subscriptions | 10,000; 50 channels per chat |
 | Push delivery | batches of up to 40 messages, about one batch per second |
+| Templates | 200; `vars` up to 50 values of 2,000 characters |
+| Scheduled notifications | 1,000 pending; first send within 366 days; repeats at most hourly |
 
 Cloudflare's own free-plan limits apply on top: 100,000 Worker requests, 100,000 Durable Object requests, 5 million SQLite rows read and 100,000 rows written per day. See [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) and [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/).
 
@@ -573,7 +653,7 @@ If you are an automated agent using this API:
 4. **Errors:** on `400`, read `error.details` and fix the request rather than retrying it unchanged. `401` means the token is wrong, expired or revoked and `403` means it lacks a scope or channel: neither goes away by retrying. On `429`, wait `Retry-After` seconds. On `5xx`, retry with exponential backoff.
 5. Use `bodyText` when you pass notification content to a language model or show it as plain text.
 6. Never put secrets or passwords in notifications. Public channels are readable by anyone who knows their name; use private channels for anything else. `GET /auth/session` tells you what your key may do.
-7. To alert people rather than programs, publish normally: subscribers get it through Web Push and Telegram without extra calls.
+7. To alert people rather than programs, publish normally: subscribers get it through Web Push, FCM and Telegram without extra calls. Use `/scheduled` instead of a timer of your own, and templates for messages you send often.
 
 ## Client SDKs
 
@@ -619,7 +699,7 @@ const client = new NotificationClient('{BASE_URL}', { apiKey: 'nmk_…' }); // a
 
 FeedSync drops a channel's notifications when the channel is cleared, made private (`access_revoked`) or listed in `missing`, and `live()` stops with an `UNAUTHORIZED` error when the key is revoked.
 
-Publishing uses the same client with a `publish` key or the master key, on a server only: `notify`, `broadcast`, `updateNotification`, `deleteNotification`, `clearChannel` and the channel methods (including `setChannelVisibility`). With the master key the SDKs also manage keys (`createKey`, `listKeys`, `revokeKey`). Each SDK's README has the details.
+Publishing uses the same client with a `publish` key or the master key, on a server only: `notify`, `broadcast` (both accept a template and variables), `schedule`, `listScheduled`, `cancelScheduled`, `updateNotification`, `deleteNotification`, `clearChannel` and the channel methods (including `setChannelVisibility`). With the master key the SDKs also manage templates (`putTemplate`, `listTemplates`, `deleteTemplate`) and keys (`createKey`, `listKeys`, `revokeKey`). The JavaScript, Dart and Kotlin SDKs register native apps for FCM with `registerDevice`. Each SDK's README has the details.
 
 ## Deploying your own copy
 
@@ -660,7 +740,15 @@ Settings live in `wrangler.jsonc` under `vars`:
 | `PUSH_ALLOWED_HOSTS` | empty | Extra push service hosts, comma-separated (a leading `.` allows subdomains). |
 | `DEFAULT_CHANNEL_VISIBILITY` | `public` | Visibility of new channels, including those created by sending to a new name. Set `private` to make every new channel private. |
 
-Secrets: `UI_PASSWORD` enables the panel login and `API_KEY` is the master key for programmatic access (scoped keys are created from it or from the panel). The optional `TELEGRAM_BOT_TOKEN` enables Telegram; with GitHub Actions add it as a repository secret and the Deploy workflow sets it. Both need at least 8 characters; set them with `wrangler secret put` or through the GitHub workflow, never in `wrangler.jsonc`.
+Secrets: `UI_PASSWORD` enables the panel login and `API_KEY` is the master key for programmatic access (scoped keys are created from it or from the panel). The optional `TELEGRAM_BOT_TOKEN` enables Telegram and `FCM_SERVICE_ACCOUNT` (the service account JSON from Firebase) enables native app push; with GitHub Actions add them as repository secrets and the Deploy workflow sets them. Both need at least 8 characters; set them with `wrangler secret put` or through the GitHub workflow, never in `wrangler.jsonc`.
+
+## Changes in version 2.3
+
+- **Native app push (FCM):** `POST /push/devices`, `POST /push/devices/unregister`, the `FCM_SERVICE_ACCOUNT` secret, and `registerDevice` in the JavaScript, Dart and Kotlin SDKs.
+- **Templates:** `PUT`/`GET`/`DELETE /templates/:name`, and `template` + `vars` on `/notify`, `/broadcast` and `/scheduled`.
+- **Scheduled and recurring notifications:** `POST`/`GET /scheduled`, `GET`/`DELETE /scheduled/:id`, with time-zone-aware repeats.
+- `title` and `body` are optional on `/notify` and `/broadcast` when a template is given.
+- Admin panel: a **Menu** with Scheduled and Templates pages, templates and **Later** in the Send dialog, and a fix for the editor losing typed text after it was opened a second time.
 
 ## Changes in version 2.2
 

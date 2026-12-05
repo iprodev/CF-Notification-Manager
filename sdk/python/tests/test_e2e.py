@@ -177,6 +177,46 @@ class EndToEndTests(unittest.TestCase):
             sync.sync()
         self.assertEqual(ctx.exception.status, 401)
 
+    def test_templates_and_scheduling(self):
+        tpl, ch = uniq("pytpl"), uniq("pysch")
+        t = self.admin.put_template(tpl, "Order {{orderId}} shipped", "Hi {{name|there}}", format="text", type="success")
+        self.assertEqual([v["name"] for v in t["variables"]], ["name", "orderId"])
+        n = self.admin.notify(ch, template=tpl, vars={"orderId": 42})
+        self.assertEqual((n.title, n.body_text), ("Order 42 shipped", "Hi there"))
+        with self.assertRaises(NotificationAPIError) as ctx:
+            self.admin.notify(ch, template=tpl)
+        self.assertEqual(ctx.exception.details[0]["path"], "vars.orderId")
+        self.assertTrue(any(x["name"] == tpl for x in self.admin.list_templates()))
+
+        import datetime
+
+        soon = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=2)
+        once = self.admin.schedule(soon, channel=ch, title="Later", body="x", format="text")
+        self.assertIsNone(once["repeat"])
+        weekly = self.admin.schedule(
+            int(time.time() * 1000) + 86_400_000,
+            channel=ch,
+            template=tpl,
+            vars={"orderId": 7},
+            repeat={"every": "week", "timezone": "Europe/Stockholm", "count": 3},
+        )
+        self.assertEqual(weekly["title"], "Order 7 shipped")
+        self.assertTrue(any(s["id"] == weekly["id"] for s in self.admin.list_scheduled()))
+        self.admin.cancel_scheduled(weekly["id"])
+        with self.assertRaises(NotificationAPIError) as ctx:
+            self.admin.get_scheduled(weekly["id"])
+        self.assertEqual(ctx.exception.status, 404)
+
+        sync = self.reader.sync([ch])
+        titles: list = []
+        for _ in range(20):
+            titles = [x.title for x in sync.sync().notifications]
+            if "Later" in titles:
+                break
+            time.sleep(0.5)
+        self.assertIn("Later", titles)
+        self.admin.delete_template(tpl)
+
 
 if __name__ == "__main__":
     unittest.main()

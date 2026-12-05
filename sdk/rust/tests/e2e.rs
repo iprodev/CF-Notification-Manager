@@ -1,7 +1,8 @@
 //! End-to-end tests need NM_BASE_URL and NM_API_KEY (see sdk/e2e/run.sh); the others always run.
 
 use cf_notifications::{
-    Content, FeedSyncState, NewKey, NotificationClient, NotificationType, Patch, Scope, Target, Visibility,
+    Content, FeedSyncState, NewKey, NotificationClient, NotificationType, Patch, Repeat, ScheduleTarget, Scope, Target,
+    Visibility,
 };
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -220,4 +221,57 @@ async fn private_channels_and_scoped_keys() {
     assert!(admin.list_keys().await.unwrap().iter().any(|k| k.id == created.key.id));
     assert!(admin.revoke_key(&created.key.id).await.unwrap().revoked_at.is_some());
     assert_eq!(sync.sync().await.unwrap_err().status, 401);
+}
+
+#[tokio::test]
+async fn templates_and_scheduling() {
+    let Ok(base) = std::env::var("NM_BASE_URL") else { return };
+    if base.is_empty() {
+        return;
+    }
+    let admin = NotificationClient::builder(&base).api_key(std::env::var("NM_API_KEY").unwrap()).build();
+    let (tpl, ch) = (format!("{}t", uniq()), format!("{}s", uniq()));
+
+    let t = admin
+        .put_template(&tpl, "Order {{orderId}} shipped", "Hi {{name|there}}", Some(json!({ "format": "text" })))
+        .await
+        .unwrap();
+    assert_eq!(t.variables.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["name", "orderId"]);
+    let n = admin.notify(&ch, Content::template(&tpl).var("orderId", 42), None).await.unwrap();
+    assert_eq!((n.title.as_str(), n.body_text.as_str()), ("Order 42 shipped", "Hi there"));
+    let err = admin.notify(&ch, Content::template(&tpl), None).await.unwrap_err();
+    assert_eq!(err.details[0].path, "vars.orderId");
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let once = admin
+        .schedule(ScheduleTarget::Channel(ch.clone()), Content::new("Later", "x").text(), now + 2000, None, None)
+        .await
+        .unwrap();
+    assert!(once.repeat.is_none());
+    let weekly = admin
+        .schedule(
+            ScheduleTarget::Channel(ch.clone()),
+            Content::template(&tpl).var("orderId", 7),
+            now + 86_400_000,
+            Some(Repeat::every("week").timezone("Europe/Stockholm").count(3)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(weekly.title, "Order 7 shipped");
+    assert!(admin.list_scheduled().await.unwrap().iter().any(|s| s.id == weekly.id));
+    admin.cancel_scheduled(&weekly.id).await.unwrap();
+    assert_eq!(admin.get_scheduled(&weekly.id).await.unwrap_err().status, 404);
+
+    let mut sync = NotificationClient::new(&base).sync(&[&ch]);
+    let mut found = false;
+    for _ in 0..20 {
+        found = sync.sync().await.unwrap().notifications.iter().any(|n| n.title == "Later");
+        if found {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(found, "the scheduled notification was published");
+    admin.delete_template(&tpl).await.unwrap();
 }

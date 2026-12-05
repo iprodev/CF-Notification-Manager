@@ -265,3 +265,65 @@ func TestEndToEndPrivateChannels(t *testing.T) {
 		t.Fatalf("want 401 after revoke, got %v", err)
 	}
 }
+
+func TestEndToEndTemplatesAndScheduling(t *testing.T) {
+	admin, reader := e2e(t)
+	ctx := context.Background()
+	tpl, ch := uniq()+"t", uniq()+"s"
+
+	tm, err := admin.PutTemplate(ctx, tpl, TemplateInput{Title: "Order {{orderId}} shipped", Body: "Hi {{name|there}}", Format: "text"})
+	if err != nil || len(tm.Variables) != 2 {
+		t.Fatalf("put template: %+v %v", tm, err)
+	}
+	n, err := admin.Notify(ctx, NotifyInput{Channel: ch, Template: tpl, Vars: map[string]interface{}{"orderId": 42}}, nil)
+	if err != nil || n.Title != "Order 42 shipped" || n.BodyText != "Hi there" {
+		t.Fatalf("notify with template: %+v %v", n, err)
+	}
+	var apiErr *APIError
+	if _, err := admin.Notify(ctx, NotifyInput{Channel: ch, Template: tpl}, nil); !errors.As(err, &apiErr) || apiErr.Details[0].Path != "vars.orderId" {
+		t.Fatalf("missing variable: %v", err)
+	}
+
+	once, err := admin.Schedule(ctx, ScheduleInput{Channel: ch, Title: "Later", Body: "x", Format: "text", SendAt: time.Now().Add(2 * time.Second)}, nil)
+	if err != nil || once.Repeat != nil {
+		t.Fatalf("schedule once: %+v %v", once, err)
+	}
+	weekly, err := admin.Schedule(ctx, ScheduleInput{
+		Channel: ch, Template: tpl, Vars: map[string]interface{}{"orderId": 7},
+		SendAt: time.Now().Add(24 * time.Hour),
+		Repeat: &Repeat{Every: "week", Timezone: "Europe/Stockholm", Count: 3},
+	}, nil)
+	if err != nil || weekly.Title != "Order 7 shipped" || weekly.Repeat.Count != 3 {
+		t.Fatalf("schedule weekly: %+v %v", weekly, err)
+	}
+	if list, err := admin.ListScheduled(ctx); err != nil || len(list) == 0 {
+		t.Fatalf("list: %v", err)
+	}
+	if err := admin.CancelScheduled(ctx, weekly.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.GetScheduled(ctx, weekly.ID); !errors.As(err, &apiErr) || apiErr.HTTPStatus != 404 {
+		t.Fatalf("want 404 after cancel, got %v", err)
+	}
+
+	sync := reader.NewFeedSync([]string{ch}, nil)
+	found := false
+	for i := 0; i < 20 && !found; i++ {
+		r, err := sync.Sync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, x := range r.Notifications {
+			found = found || x.Title == "Later"
+		}
+		if !found {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	if !found {
+		t.Fatal("the scheduled notification was not published")
+	}
+	if err := admin.DeleteTemplate(ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+}

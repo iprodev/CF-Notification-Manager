@@ -182,5 +182,53 @@ void main() {
           live.moveNext(), throwsA(isA<NotificationApiException>().having((e) => e.code, 'code', 'UNAUTHORIZED')));
       await expectLater(sync.sync(), throwsA(isA<NotificationApiException>().having((e) => e.status, 'status', 401)));
     });
+
+    test('templates, scheduling and device registration', () async {
+      final tpl = uniq();
+      final ch = uniq();
+      final t =
+          await admin.putTemplate(tpl, title: 'Order {{orderId}} shipped', body: 'Hi {{name|there}}', format: 'text');
+      expect((t['variables'] as List).map((v) => v['name']), ['name', 'orderId']);
+      final n = await admin.notify(channel: ch, template: tpl, vars: {'orderId': 42});
+      expect(n.title, 'Order 42 shipped');
+      expect(n.bodyText, 'Hi there');
+      await expectLater(admin.notify(channel: ch, template: tpl),
+          throwsA(isA<NotificationApiException>().having((e) => e.details.first['path'], 'path', 'vars.orderId')));
+
+      final once = await admin.schedule(
+          channel: ch,
+          title: 'Later',
+          body: 'x',
+          format: 'text',
+          sendAt: DateTime.now().add(const Duration(seconds: 2)));
+      expect(once.repeat, isNull);
+      final weekly = await admin.schedule(
+        channel: ch,
+        template: tpl,
+        vars: {'orderId': 7},
+        sendAt: DateTime.now().add(const Duration(days: 1)),
+        repeat: const Repeat(every: 'week', timezone: 'Europe/Stockholm', count: 3),
+      );
+      expect(weekly.title, 'Order 7 shipped');
+      expect(weekly.repeat!.count, 3);
+      expect((await admin.listScheduled()).any((s) => s.id == weekly.id), isTrue);
+      await admin.cancelScheduled(weekly.id);
+      await expectLater(admin.getScheduled(weekly.id),
+          throwsA(isA<NotificationApiException>().having((e) => e.status, 'status', 404)));
+
+      final sync = reader.sync([ch]);
+      var titles = <String>[];
+      for (var i = 0; i < 20 && !titles.contains('Later'); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        titles = (await sync.sync()).notifications.map((x) => x.title).toList();
+      }
+      expect(titles, contains('Later'));
+      await admin.deleteTemplate(tpl);
+
+      final token = 'e2e${'x' * 40}:APA91b${'y' * 100}';
+      final reg = await admin.registerDevice(token, [uniq()], platform: DevicePlatform.android);
+      expect(reg.id, startsWith('ps_'));
+      expect(await admin.unregisterDevice(token), isTrue);
+    });
   }, skip: base == null ? 'NM_BASE_URL not set' : false);
 }

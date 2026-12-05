@@ -24,6 +24,12 @@ function storageSet(key, value) {
   } catch (e) { /* ignore */ }
 }
 
+/**
+ * Quill editors live outside Alpine's reactive state: Alpine wraps stored objects in proxies,
+ * which breaks Quill's selection tracking (typed text landing in the wrong place, lost edits).
+ */
+var EDITORS = { send: null, edit: null };
+
 // eslint-disable-next-line no-unused-vars
 function notifApp() {
   return {
@@ -58,8 +64,17 @@ function notifApp() {
     showEdit: false,
     showKeys: false,
     showPush: false,
+    showScheduled: false,
+    showTemplates: false,
+    menuOpen: false,
 
-    sendForm: { channels: '', all: false, title: '', type: 'info', ttl: '', url: '', data: '' },
+    sendForm: { channels: '', all: false, title: '', type: 'info', ttl: '', url: '', data: '', template: '', vars: {}, when: 'now', sendAt: '', repeat: '', count: '' },
+    templates: [],
+    tplForm: { editing: false, name: '', description: '', title: '', body: '', format: 'text', type: 'info', url: '' },
+    tplBusy: false,
+    scheduled: [],
+    scheduledLoading: false,
+    timeZone: (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'),
     newChannelForm: { name: '', visibility: 'public' },
     editForm: { id: '', title: '', type: 'info', url: '', data: '' },
 
@@ -83,8 +98,6 @@ function notifApp() {
 
     toasts: [],
     deleteConfirm: {},
-    sendQuill: null,
-    editQuill: null,
     _timer: null,
 
     // Real-time
@@ -358,6 +371,21 @@ function notifApp() {
       return new Quill(el, { theme: 'snow', placeholder: placeholder, modules: { toolbar: QUILL_TOOLBAR } });
     },
 
+    /**
+     * A new editor every time a modal opens. Reusing one after its modal was hidden loses
+     * Quill's selection, and the first typed character then lands at the end of the text.
+     */
+    freshQuill(id, placeholder) {
+      var el = document.getElementById(id);
+      if (!el) return null;
+      var toolbar = el.previousElementSibling;
+      if (toolbar && toolbar.classList.contains('ql-toolbar')) toolbar.remove();
+      var clean = document.createElement('div');
+      clean.id = id;
+      el.replaceWith(clean);
+      return this.makeQuill(id, placeholder);
+    },
+
     editorHtml(quill) {
       if (!quill || quill.getText().trim() === '') return '';
       // getSemanticHTML() turns every space into &nbsp;, which stops text from wrapping in clients.
@@ -378,19 +406,60 @@ function notifApp() {
 
     // ── Send ──────────────────────────────────────────────────────────────
 
+    closeSend() {
+      // Hiding an editor that still has the focus confuses Quill when the modal opens again.
+      if (EDITORS.send) EDITORS.send.blur();
+      this.showSend = false;
+    },
+
+    emptySendForm(channel) {
+      return { channels: channel || '', all: false, title: '', type: 'info', ttl: '', url: '', data: '', template: '', vars: {}, when: 'now', sendAt: '', repeat: '', count: '' };
+    },
+
+    get sendVarNames() {
+      var name = this.sendForm && this.sendForm.template;
+      var t = name && this.templates.find(function (x) { return x.name === name; });
+      return t ? t.variables : [];
+    },
+
+    applyTemplate() {
+      var name = this.sendForm.template;
+      var t = this.templates.find(function (x) { return x.name === name; });
+      this.sendForm.vars = {};
+      if (!t) return;
+      this.sendForm.title = t.title;
+      this.sendForm.type = t.type;
+      this.sendForm.url = t.url || '';
+      this.sendForm.ttl = t.ttl || '';
+      this.sendForm.data = t.data ? JSON.stringify(t.data) : '';
+      if (EDITORS.send) {
+        EDITORS.send.setContents([]);
+        if (t.format === 'html') EDITORS.send.clipboard.dangerouslyPasteHTML(t.body);
+        else EDITORS.send.setText(t.body);
+      }
+    },
+
+    async loadTemplates() {
+      try {
+        this.templates = (await this.api('GET', '/templates')).data;
+      } catch (e) {
+        this.templates = [];
+      }
+    },
+
     openSendModal(channel) {
-      this.sendForm = { channels: channel || '', all: false, title: '', type: 'info', ttl: '', url: '', data: '' };
+      this.sendForm = this.emptySendForm(channel);
+      this.loadTemplates();
       this.showSend = true;
       var self = this;
       this.$nextTick(function () {
-        if (!self.sendQuill) self.sendQuill = self.makeQuill('send-body-editor', 'Notification message…');
-        else self.sendQuill.setContents([]);
+        EDITORS.send = self.freshQuill('send-body-editor', 'Notification message…');
       });
     },
 
     async submitSend() {
       if (this.submitLoading) return;
-      var body = this.editorHtml(this.sendQuill);
+      var body = this.editorHtml(EDITORS.send);
       if (!this.sendForm.title.trim()) return this.toast('Title is required', 'error');
       if (!body) return this.toast('Body is required', 'error');
       var data = this.parseData(this.sendForm.data);
@@ -403,14 +472,35 @@ function notifApp() {
       if (this.sendForm.all) payload.all = true;
       else payload.channels = channels;
       if (this.sendForm.ttl) payload.ttl = Number(this.sendForm.ttl);
-      if (this.sendForm.url.trim()) payload.url = this.sendForm.url.trim();
+      if (String(this.sendForm.url).trim()) payload.url = String(this.sendForm.url).trim();
       if (data.value !== undefined) payload.data = data.value;
+      // Template variables are filled in by the server ({{name}} in title, body and link).
+      var vars = {};
+      var given = this.sendForm.vars;
+      Object.keys(given).forEach(function (k) { if (String(given[k]).trim() !== '') vars[k] = given[k]; });
+      if (this.sendVarNames.length) payload.vars = vars;
+
+      var later = this.sendForm.when === 'later';
+      if (later) {
+        if (!this.sendForm.sendAt) return this.toast('Choose a date and time', 'error');
+        payload.sendAt = new Date(this.sendForm.sendAt).getTime();
+        if (this.sendForm.repeat) {
+          payload.repeat = { every: this.sendForm.repeat, timezone: this.timeZone };
+          if (this.sendForm.count) payload.repeat.count = Number(this.sendForm.count);
+        }
+      }
 
       this.submitLoading = true;
       try {
+        if (later) {
+          var scheduledJson = await this.api('POST', '/scheduled', payload);
+          this.toast('Scheduled for ' + this.formatTime(scheduledJson.data.sendAt));
+          this.closeSend();
+          return;
+        }
         var json = await this.api('POST', '/broadcast', payload);
         this.toast('Sent to ' + json.data.sent + ' channel(s)');
-        this.showSend = false;
+        this.closeSend();
         await this.loadChannels();
         if (this.selectedChannel) await this.reloadNotifications();
       } catch (e) {
@@ -452,6 +542,102 @@ function notifApp() {
           : '"' + ch.name + '" is now public: anyone who knows its name can read it');
       } catch (e) {
         this.fail(e, 'Failed to change visibility');
+      }
+    },
+
+    // ── Scheduled ─────────────────────────────────────────────────────────
+
+    async openScheduled() {
+      this.showScheduled = true;
+      this.scheduledLoading = true;
+      try {
+        this.scheduled = (await this.api('GET', '/scheduled')).data;
+      } catch (e) {
+        this.fail(e, 'Failed to load scheduled notifications');
+      } finally {
+        this.scheduledLoading = false;
+      }
+    },
+
+    async cancelScheduled(id) {
+      try {
+        await this.api('DELETE', '/scheduled/' + encodeURIComponent(id));
+        this.scheduled = this.scheduled.filter(function (s) { return s.id !== id; });
+        this.toast('Cancelled');
+      } catch (e) {
+        this.fail(e, 'Failed to cancel');
+      }
+    },
+
+    formatTime(ms) {
+      try {
+        return new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+      } catch (e) {
+        return new Date(ms).toISOString();
+      }
+    },
+
+    describeRepeat(s) {
+      if (!s.repeat) return 'once';
+      var unit = s.repeat.interval > 1 ? s.repeat.interval + ' ' + s.repeat.every + 's' : s.repeat.every;
+      var text = 'every ' + unit;
+      if (s.repeat.count) text += ', ' + s.sentCount + ' of ' + s.repeat.count + ' sent';
+      else if (s.sentCount) text += ', sent ' + s.sentCount + ' time(s)';
+      return text + ' (' + s.repeat.timezone + ')';
+    },
+
+    // ── Templates ─────────────────────────────────────────────────────────
+
+    resetTemplateForm() {
+      this.tplForm = { editing: false, name: '', description: '', title: '', body: '', format: 'text', type: 'info', url: '' };
+    },
+
+    async openTemplates() {
+      this.resetTemplateForm();
+      this.showTemplates = true;
+      await this.loadTemplates();
+    },
+
+    editTemplate(t) {
+      this.tplForm = {
+        editing: true,
+        name: t.name,
+        description: t.description || '',
+        title: t.title,
+        body: t.body,
+        format: t.format,
+        type: t.type,
+        url: t.url || '',
+      };
+    },
+
+    async saveTemplate() {
+      if (this.tplBusy) return;
+      var f = this.tplForm;
+      if (!f.name.trim() || !f.title.trim() || !f.body.trim()) return this.toast('Name, title and body are required', 'error');
+      var payload = { title: f.title, body: f.body, format: f.format, type: f.type };
+      if (f.description.trim()) payload.description = f.description.trim();
+      if (f.url.trim()) payload.url = f.url.trim();
+      this.tplBusy = true;
+      try {
+        await this.api('PUT', '/templates/' + encodeURIComponent(f.name.trim()), payload);
+        this.toast('Template "' + f.name.trim() + '" saved');
+        this.resetTemplateForm();
+        await this.loadTemplates();
+      } catch (e) {
+        this.fail(e, 'Failed to save the template');
+      } finally {
+        this.tplBusy = false;
+      }
+    },
+
+    async deleteTemplate(name) {
+      try {
+        await this.api('DELETE', '/templates/' + encodeURIComponent(name));
+        this.toast('Template deleted');
+        await this.loadTemplates();
+      } catch (e) {
+        this.fail(e, 'Failed to delete the template');
       }
     },
 
@@ -704,17 +890,14 @@ function notifApp() {
       this.showEdit = true;
       var self = this;
       this.$nextTick(function () {
-        if (!self.editQuill) self.editQuill = self.makeQuill('edit-body-editor', '');
-        if (self.editQuill) {
-          self.editQuill.setContents([]);
-          self.editQuill.clipboard.dangerouslyPasteHTML(self.safeHtml(notif.body || ''));
-        }
+        EDITORS.edit = self.freshQuill('edit-body-editor', '');
+        if (EDITORS.edit) EDITORS.edit.clipboard.dangerouslyPasteHTML(self.safeHtml(notif.body || ''));
       });
     },
 
     async submitEdit() {
       if (this.submitLoading) return;
-      var body = this.editorHtml(this.editQuill);
+      var body = this.editorHtml(EDITORS.edit);
       if (!this.editForm.title.trim()) return this.toast('Title is required', 'error');
       if (!body) return this.toast('Body is required', 'error');
       var data = this.parseData(this.editForm.data);

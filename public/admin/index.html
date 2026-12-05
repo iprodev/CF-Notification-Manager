@@ -79,12 +79,21 @@
                 class="bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white text-sm px-4 py-1.5 rounded-lg font-medium transition-colors">
           + Send
         </button>
-        <button @click="openPush()" title="Push notifications and Telegram"
-                class="text-gray-400 hover:text-white transition-colors p-1.5 rounded-lg hover:bg-gray-700 text-sm">Push</button>
-        <button @click="openKeys()" title="API keys"
-                class="text-gray-400 hover:text-white transition-colors p-1.5 rounded-lg hover:bg-gray-700 text-sm">Keys</button>
-        <a href="/docs/" target="_blank" rel="noopener"
-           class="text-gray-400 hover:text-white transition-colors p-1.5 rounded-lg hover:bg-gray-700 text-sm hidden sm:inline">Docs</a>
+        <div class="relative" @click.outside="menuOpen = false" @keydown.escape.window="menuOpen = false">
+          <button @click="menuOpen = !menuOpen" :aria-expanded="menuOpen" aria-haspopup="true" title="More"
+                  class="text-gray-300 hover:text-white transition-colors px-2.5 py-1.5 rounded-lg hover:bg-gray-700 text-sm flex items-center gap-1">
+            Menu
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
+          </button>
+          <div x-show="menuOpen" x-transition.opacity role="menu"
+               class="absolute right-0 mt-2 w-52 rounded-xl bg-white dark:bg-gray-800 shadow-xl ring-1 ring-black/5 dark:ring-white/10 py-1 z-30 text-sm">
+            <button role="menuitem" @click="menuOpen = false; openScheduled()" class="w-full text-left px-4 py-2 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700">Scheduled</button>
+            <button role="menuitem" @click="menuOpen = false; openTemplates()" class="w-full text-left px-4 py-2 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700">Templates</button>
+            <button role="menuitem" @click="menuOpen = false; openPush()" class="w-full text-left px-4 py-2 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700">Push &amp; Telegram</button>
+            <button role="menuitem" @click="menuOpen = false; openKeys()" class="w-full text-left px-4 py-2 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700">API keys</button>
+            <a role="menuitem" href="/docs/" target="_blank" rel="noopener" class="block px-4 py-2 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700">Documentation</a>
+          </div>
+        </div>
         <button @click="toggleTheme()" :title="darkMode ? 'Switch to light mode' : 'Switch to dark mode'"
                 class="text-gray-400 hover:text-white transition-colors p-1.5 rounded-lg hover:bg-gray-700">
           <svg x-show="darkMode" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -411,11 +420,11 @@
   </div>
 
   <!-- Send modal -->
-  <div x-show="showSend" class="fixed inset-0 bg-black/50 z-40 flex items-center justify-center p-4" @click.self="showSend = false" @keydown.escape.window="showSend = false">
+  <div x-show="showSend" class="fixed inset-0 bg-black/50 z-40 flex items-center justify-center p-4" @click.self="closeSend()" @keydown.escape.window="showSend && closeSend()">
     <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl w-full max-w-lg max-h-full overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="send-title">
       <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100 dark:border-gray-700">
         <h2 id="send-title" class="text-base font-semibold text-gray-900 dark:text-gray-100">Send notification</h2>
-        <button @click="showSend = false" aria-label="Close" class="text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors">✕</button>
+        <button @click="closeSend()" aria-label="Close" class="text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors">✕</button>
       </div>
       <form @submit.prevent="submitSend()" class="px-6 py-5 space-y-4">
         <div>
@@ -427,6 +436,26 @@
             Send to <strong>all</strong> channels
           </label>
         </div>
+        <template x-if="templates.length > 0">
+          <div>
+            <label for="send-template" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Template <span class="text-gray-400 font-normal">(optional)</span></label>
+            <select id="send-template" x-model="sendForm.template" @change="applyTemplate()" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
+              <option value="">None</option>
+              <template x-for="t in templates" :key="t.name"><option :value="t.name" x-text="t.name + (t.description ? ' — ' + t.description : '')"></option></template>
+            </select>
+          </div>
+        </template>
+        <template x-if="sendVarNames.length > 0">
+          <div class="rounded-lg border border-gray-200 dark:border-gray-700 p-3 space-y-2">
+            <p class="text-xs font-medium text-gray-500 dark:text-gray-400">Variables</p>
+            <template x-for="v in sendVarNames" :key="v.name">
+              <label class="flex items-center gap-2 text-sm">
+                <span class="w-28 shrink-0 font-mono text-xs text-gray-600 dark:text-gray-300 truncate" x-text="v.name + (v.required ? ' *' : '')"></span>
+                <input type="text" dir="auto" x-model="sendForm.vars[v.name]" :placeholder="v.required ? 'required' : 'optional'" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+              </label>
+            </template>
+          </div>
+        </template>
         <div>
           <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Title <span class="text-red-500">*</span></label>
           <input x-model="sendForm.title" type="text" required maxlength="255" dir="auto"
@@ -464,12 +493,43 @@
           <textarea x-model="sendForm.data" rows="2" placeholder='{"key": "value"}'
                     class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm font-mono bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent resize-none"></textarea>
         </div>
+        <fieldset class="rounded-lg border border-gray-200 dark:border-gray-700 p-3 space-y-3">
+          <legend class="px-1 text-sm font-medium text-gray-700 dark:text-gray-300">When</legend>
+          <div class="flex gap-4 text-sm text-gray-700 dark:text-gray-300">
+            <label class="flex items-center gap-2"><input type="radio" value="now" x-model="sendForm.when" /> Now</label>
+            <label class="flex items-center gap-2"><input type="radio" value="later" x-model="sendForm.when" /> Later</label>
+          </div>
+          <template x-if="sendForm.when === 'later'">
+            <div class="space-y-3">
+              <div>
+                <label for="send-at" class="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Date and time (<span x-text="timeZone"></span>)</label>
+                <input id="send-at" type="datetime-local" x-model="sendForm.sendAt" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label for="send-repeat" class="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Repeat</label>
+                  <select id="send-repeat" x-model="sendForm.repeat" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
+                    <option value="">Once</option>
+                    <option value="hour">Every hour</option>
+                    <option value="day">Every day</option>
+                    <option value="week">Every week</option>
+                    <option value="month">Every month</option>
+                  </select>
+                </div>
+                <div x-show="sendForm.repeat">
+                  <label for="send-count" class="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Times (empty: no end)</label>
+                  <input id="send-count" type="number" min="1" x-model="sendForm.count" placeholder="∞" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+                </div>
+              </div>
+            </div>
+          </template>
+        </fieldset>
         <div class="flex justify-end gap-3 pt-1">
-          <button type="button" @click="showSend = false"
+          <button type="button" @click="closeSend()"
                   class="text-sm px-4 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">Cancel</button>
           <button type="submit" :disabled="submitLoading"
                   class="text-sm px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium disabled:opacity-50 transition-colors">
-            <span x-text="submitLoading ? 'Sending…' : 'Send'"></span>
+            <span x-text="submitLoading ? 'Sending…' : (sendForm.when === 'later' ? 'Schedule' : 'Send')"></span>
           </button>
         </div>
       </form>
@@ -510,6 +570,100 @@
           </button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Scheduled modal -->
+  <div x-show="showScheduled" class="fixed inset-0 bg-black/50 z-40 flex items-center justify-center p-4" @click.self="showScheduled = false" @keydown.escape.window="showScheduled = false">
+    <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl w-full max-w-2xl max-h-full overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="scheduled-title">
+      <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100 dark:border-gray-700">
+        <h2 id="scheduled-title" class="text-base font-semibold text-gray-900 dark:text-gray-100">Scheduled</h2>
+        <button @click="showScheduled = false" aria-label="Close" class="text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors">✕</button>
+      </div>
+      <div class="px-6 py-5">
+        <p class="text-sm text-gray-500 dark:text-gray-400 mb-3">Create one with <strong>+ Send → Later</strong>. Times are shown in <span x-text="timeZone"></span>.</p>
+        <template x-if="!scheduledLoading && scheduled.length === 0">
+          <p class="text-sm text-gray-400 dark:text-gray-500 py-6 text-center">Nothing scheduled.</p>
+        </template>
+        <div class="divide-y divide-gray-100 dark:divide-gray-700">
+          <template x-for="s in scheduled" :key="s.id">
+            <div class="py-3 flex items-start gap-3">
+              <div class="flex-1 min-w-0">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="text-xs font-semibold px-2 py-0.5 rounded-full" :class="typeBadgeClass(s.type)" x-text="s.type"></span>
+                  <span class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate" dir="auto" x-text="s.title"></span>
+                </div>
+                <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                  <span x-text="formatTime(s.sendAt)"></span> · <span x-text="describeRepeat(s)"></span>
+                </p>
+                <p class="text-xs text-gray-400 dark:text-gray-500 mt-0.5 font-mono break-all" x-text="s.channels ? s.channels.join(', ') : 'all channels'"></p>
+              </div>
+              <button @click="confirmAction('sch_' + s.id, () => cancelScheduled(s.id))"
+                      :class="deleteConfirm['sch_' + s.id] ? 'bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400' : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'"
+                      class="text-xs px-2 py-1 rounded-lg transition-colors shrink-0 font-medium">
+                <span x-text="deleteConfirm['sch_' + s.id] ? 'Confirm?' : 'Cancel'"></span>
+              </button>
+            </div>
+          </template>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Templates modal -->
+  <div x-show="showTemplates" class="fixed inset-0 bg-black/50 z-40 flex items-center justify-center p-4" @click.self="showTemplates = false" @keydown.escape.window="showTemplates = false">
+    <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl w-full max-w-2xl max-h-full overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="templates-title">
+      <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100 dark:border-gray-700">
+        <h2 id="templates-title" class="text-base font-semibold text-gray-900 dark:text-gray-100">Templates</h2>
+        <button @click="showTemplates = false" aria-label="Close" class="text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors">✕</button>
+      </div>
+      <div class="px-6 py-5 space-y-5">
+        <form @submit.prevent="saveTemplate()" class="rounded-xl border border-gray-200 dark:border-gray-700 p-4 space-y-3">
+          <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100" x-text="tplForm.editing ? 'Edit ' + tplForm.name : 'New template'"></h3>
+          <p class="text-xs text-gray-500 dark:text-gray-400">Use <code>{{name}}</code> for values given when sending, or <code>{{name|fallback}}</code>.</p>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <input x-model="tplForm.name" :disabled="tplForm.editing" type="text" placeholder="name, e.g. order-shipped" aria-label="Name" pattern="[a-z0-9]([a-z0-9\-]{0,62}[a-z0-9])?" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+            <input x-model="tplForm.description" type="text" placeholder="Description (optional)" aria-label="Description" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+          </div>
+          <input x-model="tplForm.title" type="text" dir="auto" placeholder="Title: Order {{orderId}} shipped" aria-label="Title" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+          <textarea x-model="tplForm.body" rows="4" dir="auto" placeholder="Body" aria-label="Body" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent"></textarea>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <select x-model="tplForm.format" aria-label="Format" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
+              <option value="text">Plain text</option>
+              <option value="html">HTML</option>
+            </select>
+            <select x-model="tplForm.type" aria-label="Type" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
+              <template x-for="t in types" :key="t"><option :value="t" x-text="t"></option></template>
+            </select>
+            <input x-model="tplForm.url" type="text" placeholder="Link (optional)" aria-label="Link" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+          </div>
+          <div class="flex justify-end gap-2">
+            <button type="button" x-show="tplForm.editing" @click="resetTemplateForm()" class="text-sm px-4 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300">Cancel</button>
+            <button type="submit" :disabled="tplBusy" class="text-sm px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium disabled:opacity-50" x-text="tplForm.editing ? 'Save' : 'Create'"></button>
+          </div>
+        </form>
+        <template x-if="templates.length === 0">
+          <p class="text-sm text-gray-400 dark:text-gray-500 text-center">No templates yet.</p>
+        </template>
+        <div class="divide-y divide-gray-100 dark:divide-gray-700">
+          <template x-for="t in templates" :key="t.name">
+            <div class="py-3 flex items-start gap-3">
+              <div class="flex-1 min-w-0">
+                <p class="text-sm font-medium text-gray-900 dark:text-gray-100"><span class="font-mono" x-text="t.name"></span>
+                  <span class="text-gray-400 font-normal" x-text="t.description ? ' — ' + t.description : ''"></span></p>
+                <p class="text-xs text-gray-500 dark:text-gray-400 truncate" dir="auto" x-text="t.title"></p>
+                <p class="text-xs text-gray-400 dark:text-gray-500 font-mono" x-text="t.variables.length ? t.variables.map(function (v) { return v.name; }).join(', ') : 'no variables'"></p>
+              </div>
+              <button @click="editTemplate(t)" class="text-xs px-2 py-1 rounded-lg bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600 shrink-0">Edit</button>
+              <button @click="confirmAction('tpl_' + t.name, () => deleteTemplate(t.name))"
+                      :class="deleteConfirm['tpl_' + t.name] ? 'bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400' : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'"
+                      class="text-xs px-2 py-1 rounded-lg transition-colors shrink-0 font-medium">
+                <span x-text="deleteConfirm['tpl_' + t.name] ? 'Confirm?' : 'Delete'"></span>
+              </button>
+            </div>
+          </template>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -625,7 +779,7 @@
 
         <template x-if="pushStats">
           <p class="text-xs text-gray-400 dark:text-gray-500 border-t border-gray-100 dark:border-gray-700 pt-4"
-             x-text="pushStats.webPush.subscriptions + ' browser(s) and ' + pushStats.telegram.chats + ' Telegram chat(s) subscribed · ' + (pushStats.pending.jobs + pushStats.pending.retries) + ' delivery job(s) pending'"></p>
+             x-text="pushStats.webPush.subscriptions + ' browser(s), ' + pushStats.fcm.devices + ' app device(s)' + (pushStats.fcm.enabled ? '' : ' (FCM off)') + ' and ' + pushStats.telegram.chats + ' Telegram chat(s) subscribed · ' + (pushStats.pending.jobs + pushStats.pending.retries) + ' delivery job(s) pending'"></p>
         </template>
       </div>
     </div>

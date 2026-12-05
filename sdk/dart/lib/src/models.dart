@@ -255,3 +255,77 @@ class CreatedKey {
   final ApiKeyInfo key;
   final String token;
 }
+
+/// Platform of a native app registered for FCM.
+enum DevicePlatform { android, ios, web }
+
+/// When a scheduled notification repeats.
+class Repeat {
+  const Repeat({required this.every, this.interval = 1, this.timezone = 'UTC', this.count, this.until});
+
+  /// `hour`, `day`, `week` or `month`.
+  final String every;
+  final int interval;
+
+  /// IANA time zone, for example `Europe/Stockholm`.
+  final String timezone;
+
+  /// Total number of sends, the first one included.
+  final int? count;
+  final DateTime? until;
+
+  Map<String, dynamic> toJson() => {
+        'every': every,
+        'interval': interval,
+        'timezone': timezone,
+        if (count != null) 'count': count,
+        if (until != null) 'until': until!.millisecondsSinceEpoch,
+      };
+
+  factory Repeat.fromJson(Map<String, dynamic> json) => Repeat(
+        every: json['every'] as String,
+        interval: (json['interval'] as num?)?.toInt() ?? 1,
+        timezone: json['timezone'] as String? ?? 'UTC',
+        count: (json['count'] as num?)?.toInt(),
+        until: json['until'] == null ? null : DateTime.fromMillisecondsSinceEpoch((json['until'] as num).toInt()),
+      );
+}
+
+/// A pending scheduled notification.
+class ScheduledNotification {
+  const ScheduledNotification({
+    required this.id,
+    required this.channels,
+    required this.title,
+    required this.bodyText,
+    required this.type,
+    required this.sendAt,
+    required this.repeat,
+    required this.sentCount,
+    required this.createdBy,
+  });
+
+  final String id;
+
+  /// Null when it goes to every channel.
+  final List<String>? channels;
+  final String title;
+  final String bodyText;
+  final NotificationType type;
+  final DateTime sendAt;
+  final Repeat? repeat;
+  final int sentCount;
+  final String createdBy;
+
+  factory ScheduledNotification.fromJson(Map<String, dynamic> json) => ScheduledNotification(
+        id: json['id'] as String,
+        channels: (json['channels'] as List?)?.cast<String>(),
+        title: json['title'] as String,
+        bodyText: json['bodyText'] as String? ?? '',
+        type: NotificationType.values.firstWhere((t) => t.name == json['type'], orElse: () => NotificationType.info),
+        sendAt: DateTime.fromMillisecondsSinceEpoch((json['sendAt'] as num).toInt()),
+        repeat: json['repeat'] == null ? null : Repeat.fromJson((json['repeat'] as Map).cast<String, dynamic>()),
+        sentCount: (json['sentCount'] as num?)?.toInt() ?? 0,
+        createdBy: json['createdBy'] as String? ?? '',
+      );
+}

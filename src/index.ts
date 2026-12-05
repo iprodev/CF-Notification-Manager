@@ -11,6 +11,8 @@ import { notificationRoutes } from './routes/notifications';
 import { keyRoutes } from './routes/keys';
 import { notifyRoutes } from './routes/notify';
 import { pushRoutes } from './routes/push';
+import { scheduledRoutes } from './routes/scheduled';
+import { templateRoutes } from './routes/templates';
 import { telegramRoutes } from './routes/telegram';
 import type { Scope } from './types';
 
@@ -52,7 +54,17 @@ export const ROUTES: ReadonlyArray<{ method: string; path: string; auth: RouteAu
   { method: 'GET', path: '/push/config', auth: 'none' },
   { method: 'POST', path: '/push/subscriptions', auth: 'optional' },
   { method: 'POST', path: '/push/unsubscribe', auth: 'none' },
+  { method: 'POST', path: '/push/devices', auth: 'optional' },
+  { method: 'POST', path: '/push/devices/unregister', auth: 'none' },
   { method: 'GET', path: '/push/stats', auth: 'admin' },
+  { method: 'GET', path: '/templates', auth: 'publish' },
+  { method: 'GET', path: '/templates/:name', auth: 'publish' },
+  { method: 'PUT', path: '/templates/:name', auth: 'manage' },
+  { method: 'DELETE', path: '/templates/:name', auth: 'manage' },
+  { method: 'POST', path: '/scheduled', auth: 'publish' },
+  { method: 'GET', path: '/scheduled', auth: 'publish' },
+  { method: 'GET', path: '/scheduled/:id', auth: 'publish' },
+  { method: 'DELETE', path: '/scheduled/:id', auth: 'publish' },
   { method: 'GET', path: '/telegram', auth: 'admin' },
   { method: 'POST', path: '/telegram/setup', auth: 'admin' },
   { method: 'POST', path: '/telegram/subscriptions', auth: 'manage' },
@@ -62,7 +74,7 @@ export const ROUTES: ReadonlyArray<{ method: string; path: string; auth: RouteAu
 
 const PUBLIC_READ = /^\/(feed|ws|health|push\/config|notifications\/[^/]+(\/[^/]+)?)\/?$/;
 /** Writes any web page may make: subscribing a browser to push notifications. */
-const PUBLIC_WRITE = /^\/push\/(subscriptions|unsubscribe)\/?$/;
+const PUBLIC_WRITE = /^\/push\/(subscriptions|unsubscribe|devices|devices\/unregister)\/?$/;
 export const publicLimiter = new FixedWindowLimiter(60_000);
 
 /** Endpoints open to every origin and rate limited per IP. */
@@ -93,7 +105,7 @@ app.use(
       const allowed = (c as AppContext).get('cfg').adminCorsOrigins;
       return allowed.includes('*') || allowed.includes(origin) ? origin : null;
     },
-    allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
     exposeHeaders: ['Retry-After', 'Idempotency-Replayed'],
     maxAge: 86_400,
@@ -128,6 +140,8 @@ app.route('/', notifyRoutes);
 app.route('/', notificationRoutes);
 app.route('/', pushRoutes);
 app.route('/', telegramRoutes);
+app.route('/', templateRoutes);
+app.route('/', scheduledRoutes);
 
 // 405 for known paths with an unsupported method.
 for (const path of new Set(ROUTES.map((r) => r.path))) {

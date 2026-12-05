@@ -3,3 +3,5 @@ UI_PASSWORD=change-me-please
 API_KEY=dev-api-key-change-me
 # Optional: a bot token from @BotFather enables Telegram delivery.
 # TELEGRAM_BOT_TOKEN=123456:ABC...
+# Optional: the Firebase service account JSON (one line) enables native app push.
+# FCM_SERVICE_ACCOUNT={"type":"service_account","project_id":"...",...}

@@ -82,3 +82,21 @@ NotificationClient.pushSupported();                          // false on iOS out
 ## Errors
 
 All methods throw `NotificationAPIError`, which has `code`, `status`, `details` and `retryAfter`.
+
+## Templates, scheduling and native apps
+
+```js
+await admin.putTemplate('order-shipped', { title: 'Order {{orderId}} shipped', body: 'Hi {{name|there}}', format: 'text' });
+await admin.notify({ channel: 'my-shop', template: 'order-shipped', vars: { orderId: 1042 } });
+
+const s = await admin.schedule({
+  channel: 'team', title: 'Stand-up', body: 'In 10 minutes', format: 'text',
+  sendAt: '2026-12-07T09:20:00+01:00',
+  repeat: { every: 'day', timezone: 'Europe/Stockholm', count: 30 },
+});
+await admin.listScheduled();
+await admin.cancelScheduled(s.id);
+
+// React Native / Capacitor / Flutter web apps with Firebase: register the FCM token.
+await client.registerDevice(fcmToken, ['my-shop'], { platform: 'android' });
+```

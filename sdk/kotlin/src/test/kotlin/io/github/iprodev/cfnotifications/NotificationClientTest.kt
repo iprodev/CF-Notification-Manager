@@ -191,4 +191,49 @@ class NotificationClientTest {
         val revoked = assertFailsWith<NotificationApiException> { sync.sync() }
         assertEquals(401, revoked.status)
     }
+
+    @Test
+    fun templatesSchedulingAndDevices() = runBlocking {
+        if (base.isEmpty()) return@runBlocking println("skipped: NM_BASE_URL not set")
+        val admin = NotificationClient(base, apiKey = key)
+        val tpl = uniq()
+        val ch = uniq()
+        val t = admin.putTemplate(tpl, TemplateInput(title = "Order {{orderId}} shipped", body = "Hi {{name|there}}", format = "text"))
+        assertEquals(listOf("name", "orderId"), t.variables.map { it.name })
+        val n = admin.notify(NotifyInput(ch, template = tpl, vars = mapOf("orderId" to "42")))
+        assertEquals("Order 42 shipped" to "Hi there", n.title to n.bodyText)
+        val missing = assertFailsWith<NotificationApiException> { admin.notify(NotifyInput(ch, template = tpl)) }
+        assertEquals("vars.orderId", missing.details.first().first)
+
+        val once = admin.schedule(ScheduleInput(sendAt = System.currentTimeMillis() + 2000, channel = ch, title = "Later", body = "x", format = "text"))
+        assertEquals(null, once.repeat)
+        val weekly = admin.schedule(
+            ScheduleInput(
+                sendAt = System.currentTimeMillis() + 86_400_000,
+                channel = ch,
+                template = tpl,
+                vars = mapOf("orderId" to "7"),
+                repeat = Repeat(every = "week", timezone = "Europe/Stockholm", count = 3),
+            ),
+        )
+        assertEquals("Order 7 shipped", weekly.title)
+        assertTrue(admin.listScheduled().any { it.id == weekly.id })
+        admin.cancelScheduled(weekly.id)
+        assertEquals(404, assertFailsWith<NotificationApiException> { admin.getScheduled(weekly.id) }.status)
+
+        val sync = NotificationClient(base).sync(listOf(ch))
+        var titles = emptyList<String>()
+        repeat(20) {
+            if ("Later" !in titles) {
+                kotlinx.coroutines.delay(500)
+                titles = sync.sync().notifications.map { it.title }
+            }
+        }
+        assertTrue("Later" in titles)
+        admin.deleteTemplate(tpl)
+
+        val token = "e2e" + "x".repeat(40) + ":APA91b" + "y".repeat(100)
+        assertTrue(admin.registerDevice(token, listOf(uniq()), DevicePlatform.IOS).id.startsWith("ps_"))
+        assertTrue(admin.unregisterDevice(token))
+    }
 }

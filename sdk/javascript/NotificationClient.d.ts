@@ -75,11 +75,74 @@ export interface ContentInput {
   ttl?: number;
 }
 
-export interface NotifyInput extends ContentInput {
-  channel: string;
+/** Fill in a template instead of (or on top of) title and body. */
+export interface TemplateFields {
+  template?: string;
+  vars?: Record<string, string | number | boolean>;
 }
 
-export type BroadcastInput = ContentInput & ({ channels: string[]; all?: never } | { all: true; channels?: never });
+/** Content given directly, or by a template. */
+export type ContentOrTemplate = (ContentInput & TemplateFields) | (Partial<ContentInput> & TemplateFields & { template: string });
+
+export type NotifyInput = ContentOrTemplate & { channel: string };
+
+export type BroadcastInput = ContentOrTemplate & ({ channels: string[]; all?: never } | { all: true; channels?: never });
+
+export interface Repeat {
+  every: 'hour' | 'day' | 'week' | 'month';
+  interval?: number;
+  /** IANA time zone, e.g. Europe/Stockholm (default UTC). */
+  timezone?: string;
+  /** Total number of sends, the first one included. */
+  count?: number;
+  until?: Date | number | string;
+}
+
+export type ScheduleInput = ContentOrTemplate &
+  ({ channel: string } | { channels: string[] } | { all: true }) & {
+    sendAt: Date | number | string;
+    repeat?: Repeat;
+  };
+
+export interface Scheduled {
+  id: string;
+  channels: string[] | null;
+  title: string;
+  body: string;
+  bodyText: string;
+  type: NotificationType;
+  url?: string;
+  data?: Record<string, unknown>;
+  ttl: number;
+  sendAt: number;
+  repeat: (Repeat & { interval: number; timezone: string; until?: number }) | null;
+  sentCount: number;
+  lastSentAt: number | null;
+  createdAt: number;
+  createdBy: string;
+}
+
+export interface TemplateInput {
+  description?: string;
+  title: string;
+  body: string;
+  format?: 'html' | 'text';
+  type?: NotificationType;
+  url?: string;
+  data?: Record<string, unknown>;
+  ttl?: number;
+}
+
+export interface Template extends Required<Omit<TemplateInput, 'description' | 'url' | 'data' | 'ttl'>> {
+  name: string;
+  description: string | null;
+  url: string | null;
+  data: Record<string, unknown> | null;
+  ttl: number | null;
+  variables: { name: string; required: boolean }[];
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface NotificationPatch {
   title?: string;
@@ -188,6 +251,24 @@ export declare class NotificationClient {
     name: string,
   ): Promise<{ channel: string; visibility: Visibility; total: number; byType: Record<NotificationType, number> }>;
 
+  schedule(input: ScheduleInput, options?: WriteOptions): Promise<Scheduled>;
+  listScheduled(): Promise<Scheduled[]>;
+  getScheduled(id: string): Promise<Scheduled>;
+  cancelScheduled(id: string): Promise<void>;
+
+  putTemplate(name: string, template: TemplateInput): Promise<Template>;
+  listTemplates(): Promise<Template[]>;
+  getTemplate(name: string): Promise<Template>;
+  deleteTemplate(name: string): Promise<void>;
+
+  /** Native apps: registers an FCM registration token for channels (replacing an earlier list). */
+  registerDevice(
+    token: string,
+    channels: string[],
+    options?: { platform?: 'android' | 'ios' | 'web' },
+  ): Promise<{ id: string; channels: string[]; missing: string[] }>;
+  unregisterDevice(token: string): Promise<boolean>;
+
   /**
    * Browsers: turns on push notifications for `channels` (replacing an earlier list). Needs
    * push-sw.js served from your site. On iPhone/iPad only in web apps added to the Home Screen.
@@ -202,6 +283,7 @@ export declare class NotificationClient {
   }): Promise<{ supported: boolean; permission: string; subscribed: boolean; channels: string[] }>;
   pushConfig(): Promise<{
     webPush: { publicKey: string };
+    fcm: { enabled: boolean };
     telegram: { enabled: boolean; botUsername: string | null; link: string | null };
   }>;
   static pushSupported(): boolean;

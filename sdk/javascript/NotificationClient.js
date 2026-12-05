@@ -21,7 +21,7 @@
  *                    { idempotencyKey: 'order-1042' });
  */
 
-export const SDK_VERSION = '2.2.0';
+export const SDK_VERSION = '2.3.0';
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
@@ -165,8 +165,9 @@ export class NotificationClient {
   // ─── Writing (key required) ────────────────────────────────────────────────
 
   /**
-   * Sends a notification to one channel.
-   * @param {NotifyInput} input
+   * Sends a notification to one channel. Instead of title and body you can give
+   * `template: 'name'` and `vars: { … }`.
+   * @param {NotifyInput & TemplateFields} input
    * @param {{ idempotencyKey?: string }} [opts] Same key + same body within 24 h returns the original result.
    * @returns {Promise<Notification>}
    */
@@ -233,6 +234,86 @@ export class NotificationClient {
   /** @returns {Promise<{ channel: string, total: number, byType: Record<NotificationType, number> }>} */
   async getChannelStats(name) {
     return (await this._request('GET', `/channels/${enc(name)}/stats`, undefined, { auth: true })).data;
+  }
+
+  // ─── Scheduled notifications ───────────────────────────────────────────────
+
+  /**
+   * Sends a notification later, once or repeatedly. Give `channel`, `channels` or `all: true`,
+   * the content (or a `template` with `vars`), `sendAt` (Date, Unix ms or ISO 8601) and optionally
+   * `repeat: { every: 'hour'|'day'|'week'|'month', interval?, timezone?, count?, until? }`.
+   * @param {ScheduleInput} input
+   * @param {{ idempotencyKey?: string }} [opts]
+   * @returns {Promise<Scheduled>}
+   */
+  async schedule(input, { idempotencyKey } = {}) {
+    const body = { ...input, sendAt: toTime(input.sendAt) };
+    if (input.repeat?.until !== undefined) body.repeat = { ...input.repeat, until: toTime(input.repeat.until) };
+    return (await this._request('POST', '/scheduled', body, { auth: true, idempotencyKey })).data;
+  }
+
+  /** Pending scheduled notifications, next first. @returns {Promise<Scheduled[]>} */
+  async listScheduled() {
+    return (await this._request('GET', '/scheduled', undefined, { auth: true })).data;
+  }
+
+  /** @returns {Promise<Scheduled>} */
+  async getScheduled(id) {
+    return (await this._request('GET', `/scheduled/${enc(id)}`, undefined, { auth: true })).data;
+  }
+
+  /** Cancels a scheduled notification and its repeats. @returns {Promise<void>} */
+  async cancelScheduled(id) {
+    await this._request('DELETE', `/scheduled/${enc(id)}`, undefined, { auth: true });
+  }
+
+  // ─── Templates ─────────────────────────────────────────────────────────────
+
+  /**
+   * Creates or replaces a template. Use {{name}} or {{name|fallback}} in title, body and url;
+   * send with `notify({ channel, template: 'name', vars: { … } })`.
+   * @param {string} name
+   * @param {TemplateInput} template
+   * @returns {Promise<Template>}
+   */
+  async putTemplate(name, template) {
+    return (await this._request('PUT', `/templates/${enc(name)}`, template, { auth: true })).data;
+  }
+
+  /** @returns {Promise<Template[]>} */
+  async listTemplates() {
+    return (await this._request('GET', '/templates', undefined, { auth: true })).data;
+  }
+
+  /** @returns {Promise<Template>} */
+  async getTemplate(name) {
+    return (await this._request('GET', `/templates/${enc(name)}`, undefined, { auth: true })).data;
+  }
+
+  /** @returns {Promise<void>} */
+  async deleteTemplate(name) {
+    await this._request('DELETE', `/templates/${enc(name)}`, undefined, { auth: true });
+  }
+
+  // ─── Native apps (FCM) ─────────────────────────────────────────────────────
+
+  /**
+   * Registers a native app's FCM registration token for channels (replacing an earlier list).
+   * Call it at every app start and whenever the token changes. Private channels need an apiKey
+   * with read access. Needs FCM_SERVICE_ACCOUNT on the server.
+   * @param {string} token
+   * @param {string[]} channels
+   * @param {{ platform?: 'android'|'ios'|'web' }} [opts]
+   * @returns {Promise<{ id: string, channels: string[], missing: string[] }>}
+   */
+  async registerDevice(token, channels, { platform = 'android' } = {}) {
+    const { data, meta } = await this._request('POST', '/push/devices', { token, platform, channels });
+    return { id: data.id, channels: data.channels, missing: meta?.missing ?? [] };
+  }
+
+  /** @returns {Promise<boolean>} false when the token was not registered */
+  async unregisterDevice(token) {
+    return (await this._request('POST', '/push/devices/unregister', { token })).data.unregistered;
   }
 
   // ─── Push notifications (browsers) ─────────────────────────────────────────
@@ -754,6 +835,11 @@ function sameChannels(a, b) {
   return sorted.every((c, i) => c === b[i]);
 }
 
+function toTime(value) {
+  if (value instanceof Date) return value.getTime();
+  return value;
+}
+
 function fromBase64Url(value) {
   const b64 = value.replace(/-/g, '+').replace(/_/g, '/');
   const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
@@ -810,6 +896,18 @@ function retryAfter(response) {
  * @typedef {{ state?: { channels: string[], cursor?: string, items: Notification[] }, limit?: number }} FeedSyncOptions
  * @typedef {{ title: string, body: string, format?: 'html'|'text', type?: NotificationType, url?: string,
  *   data?: Record<string, unknown>, ttl?: number }} ContentInput
+ * @typedef {{ template?: string, vars?: Record<string, string|number|boolean> }} TemplateFields
  * @typedef {ContentInput & { channel: string }} NotifyInput
+ * @typedef {{ every: 'hour'|'day'|'week'|'month', interval?: number, timezone?: string, count?: number,
+ *   until?: Date|number|string }} Repeat
+ * @typedef {Partial<ContentInput> & TemplateFields & { channel?: string, channels?: string[], all?: true,
+ *   sendAt: Date|number|string, repeat?: Repeat }} ScheduleInput
+ * @typedef {{ id: string, channels: string[]|null, title: string, body: string, bodyText: string, type: NotificationType,
+ *   url?: string, data?: Record<string, unknown>, ttl: number, sendAt: number, repeat: Repeat|null, sentCount: number,
+ *   lastSentAt: number|null, createdAt: number, createdBy: string }} Scheduled
+ * @typedef {{ description?: string, title: string, body: string, format?: 'html'|'text', type?: NotificationType,
+ *   url?: string, data?: Record<string, unknown>, ttl?: number }} TemplateInput
+ * @typedef {TemplateInput & { name: string, variables: { name: string, required: boolean }[], createdAt: number,
+ *   updatedAt: number }} Template
  * @typedef {ContentInput & ({ channels: string[] } | { all: true })} BroadcastInput
  */

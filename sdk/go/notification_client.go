@@ -40,7 +40,7 @@ import (
 )
 
 // Version of this SDK.
-const Version = "2.1.0"
+const Version = "2.3.0"
 
 // maxResponseBytes caps how much of a response body is read.
 const maxResponseBytes = 4 << 20
@@ -170,26 +170,117 @@ type FeedResult struct {
 // NotifyInput is the body of Notify.
 type NotifyInput struct {
 	Channel string                 `json:"channel"`
-	Title   string                 `json:"title"`
-	Body    string                 `json:"body"`
+	Title   string                 `json:"title,omitempty"`  // required unless Template is set
+	Body    string                 `json:"body,omitempty"`   // required unless Template is set
 	Format  string                 `json:"format,omitempty"` // "html" (default) or "text"
 	Type    NotificationType       `json:"type,omitempty"`
 	URL     string                 `json:"url,omitempty"`
 	Data    map[string]interface{} `json:"data,omitempty"`
 	TTL     int                    `json:"ttl,omitempty"` // seconds, >= 60
+	// Template fills in a stored template; Vars are the values for its {{placeholders}}.
+	Template string                 `json:"template,omitempty"`
+	Vars     map[string]interface{} `json:"vars,omitempty"`
 }
 
 // BroadcastInput is the body of Broadcast. Set either Channels or All.
 type BroadcastInput struct {
 	Channels []string               `json:"channels,omitempty"`
 	All      bool                   `json:"all,omitempty"`
-	Title    string                 `json:"title"`
-	Body     string                 `json:"body"`
+	Title    string                 `json:"title,omitempty"`
+	Body     string                 `json:"body,omitempty"`
 	Format   string                 `json:"format,omitempty"`
 	Type     NotificationType       `json:"type,omitempty"`
 	URL      string                 `json:"url,omitempty"`
 	Data     map[string]interface{} `json:"data,omitempty"`
 	TTL      int                    `json:"ttl,omitempty"`
+	Template string                 `json:"template,omitempty"`
+	Vars     map[string]interface{} `json:"vars,omitempty"`
+}
+
+// Repeat makes a scheduled notification recur.
+type Repeat struct {
+	Every    string `json:"every"`              // hour | day | week | month
+	Interval int    `json:"interval,omitempty"` // every N units (default 1)
+	Timezone string `json:"timezone,omitempty"` // IANA zone, e.g. Europe/Stockholm (default UTC)
+	Count    int    `json:"count,omitempty"`    // total sends, the first one included
+	Until    int64  `json:"until,omitempty"`    // Unix ms
+}
+
+// ScheduleInput is the body of Schedule. Set exactly one of Channel, Channels or All.
+type ScheduleInput struct {
+	Channel  string                 `json:"channel,omitempty"`
+	Channels []string               `json:"channels,omitempty"`
+	All      bool                   `json:"all,omitempty"`
+	Title    string                 `json:"title,omitempty"`
+	Body     string                 `json:"body,omitempty"`
+	Format   string                 `json:"format,omitempty"`
+	Type     NotificationType       `json:"type,omitempty"`
+	URL      string                 `json:"url,omitempty"`
+	Data     map[string]interface{} `json:"data,omitempty"`
+	TTL      int                    `json:"ttl,omitempty"`
+	Template string                 `json:"template,omitempty"`
+	Vars     map[string]interface{} `json:"vars,omitempty"`
+	SendAt   time.Time              `json:"-"`
+	Repeat   *Repeat                `json:"repeat,omitempty"`
+}
+
+// MarshalJSON sends SendAt as Unix milliseconds.
+func (in ScheduleInput) MarshalJSON() ([]byte, error) {
+	type plain ScheduleInput
+	return json.Marshal(struct {
+		plain
+		SendAt int64 `json:"sendAt"`
+	}{plain(in), in.SendAt.UnixMilli()})
+}
+
+// Scheduled is a pending scheduled notification.
+type Scheduled struct {
+	ID         string                 `json:"id"`
+	Channels   []string               `json:"channels"` // nil: all channels
+	Title      string                 `json:"title"`
+	Body       string                 `json:"body"`
+	BodyText   string                 `json:"bodyText"`
+	Type       NotificationType       `json:"type"`
+	URL        string                 `json:"url,omitempty"`
+	Data       map[string]interface{} `json:"data,omitempty"`
+	TTL        int                    `json:"ttl"`
+	SendAt     int64                  `json:"sendAt"`
+	Repeat     *Repeat                `json:"repeat"`
+	SentCount  int                    `json:"sentCount"`
+	LastSentAt *int64                 `json:"lastSentAt"`
+	CreatedAt  int64                  `json:"createdAt"`
+	CreatedBy  string                 `json:"createdBy"`
+}
+
+// TemplateInput is the body of PutTemplate. Use {{name}} or {{name|fallback}} in Title, Body and URL.
+type TemplateInput struct {
+	Description string                 `json:"description,omitempty"`
+	Title       string                 `json:"title"`
+	Body        string                 `json:"body"`
+	Format      string                 `json:"format,omitempty"`
+	Type        NotificationType       `json:"type,omitempty"`
+	URL         string                 `json:"url,omitempty"`
+	Data        map[string]interface{} `json:"data,omitempty"`
+	TTL         int                    `json:"ttl,omitempty"`
+}
+
+// Template is a stored template.
+type Template struct {
+	Name        string                 `json:"name"`
+	Description *string                `json:"description"`
+	Title       string                 `json:"title"`
+	Body        string                 `json:"body"`
+	Format      string                 `json:"format"`
+	Type        NotificationType       `json:"type"`
+	URL         *string                `json:"url"`
+	Data        map[string]interface{} `json:"data"`
+	TTL         *int                   `json:"ttl"`
+	Variables   []struct {
+		Name     string `json:"name"`
+		Required bool   `json:"required"`
+	} `json:"variables"`
+	CreatedAt int64 `json:"createdAt"`
+	UpdatedAt int64 `json:"updatedAt"`
 }
 
 // BroadcastResult is the response of Broadcast.
@@ -596,6 +687,82 @@ func (c *Client) ChannelStats(ctx context.Context, name string) (*ChannelStats, 
 		return nil, err
 	}
 	return &out.Data, nil
+}
+
+// ─── Scheduled notifications ──────────────────────────────────────────────────
+
+// Schedule sends a notification later, once or repeatedly.
+func (c *Client) Schedule(ctx context.Context, in ScheduleInput, opts *WriteOptions) (*Scheduled, error) {
+	var out struct {
+		Data Scheduled `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/scheduled", in, true, idemKey(opts), &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// ListScheduled returns pending scheduled notifications, next first.
+func (c *Client) ListScheduled(ctx context.Context) ([]Scheduled, error) {
+	var out struct {
+		Data []Scheduled `json:"data"`
+	}
+	err := c.do(ctx, http.MethodGet, "/scheduled", nil, true, "", &out)
+	return out.Data, err
+}
+
+// GetScheduled returns one scheduled notification.
+func (c *Client) GetScheduled(ctx context.Context, id string) (*Scheduled, error) {
+	var out struct {
+		Data Scheduled `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/scheduled/"+url.PathEscape(id), nil, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// CancelScheduled cancels a scheduled notification and its repeats.
+func (c *Client) CancelScheduled(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/scheduled/"+url.PathEscape(id), nil, true, "", nil)
+}
+
+// ─── Templates ────────────────────────────────────────────────────────────────
+
+// PutTemplate creates or replaces a template.
+func (c *Client) PutTemplate(ctx context.Context, name string, in TemplateInput) (*Template, error) {
+	var out struct {
+		Data Template `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodPut, "/templates/"+url.PathEscape(name), in, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// ListTemplates returns every template.
+func (c *Client) ListTemplates(ctx context.Context) ([]Template, error) {
+	var out struct {
+		Data []Template `json:"data"`
+	}
+	err := c.do(ctx, http.MethodGet, "/templates", nil, true, "", &out)
+	return out.Data, err
+}
+
+// GetTemplate returns one template.
+func (c *Client) GetTemplate(ctx context.Context, name string) (*Template, error) {
+	var out struct {
+		Data Template `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/templates/"+url.PathEscape(name), nil, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// DeleteTemplate deletes a template.
+func (c *Client) DeleteTemplate(ctx context.Context, name string) error {
+	return c.do(ctx, http.MethodDelete, "/templates/"+url.PathEscape(name), nil, true, "", nil)
 }
 
 // ─── API keys (master API key only) ───────────────────────────────────────────

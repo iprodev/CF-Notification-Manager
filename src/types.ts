@@ -155,3 +155,38 @@ export function principalCanRead(p: Principal | null, channel: string, visibilit
   if (p.kind === 'admin') return true;
   return (p.scopes.includes('read') || p.scopes.includes('manage')) && channelMatches(channel, p.channels);
 }
+
+export interface ScheduledInfo {
+  id: string;
+  /** Null when sent to every channel the creator may publish to (resolved at each send). */
+  channels: string[] | null;
+  title: string;
+  body: string;
+  bodyText: string;
+  type: NotificationType;
+  url?: string;
+  data?: JsonObject;
+  ttl: number;
+  /** Next send (Unix ms). */
+  sendAt: number;
+  repeat: import('./schedule').Repeat | null;
+  sentCount: number;
+  lastSentAt: number | null;
+  createdAt: number;
+  /** "admin" (master key or panel session) or the id of the key that created it. */
+  createdBy: string;
+}
+
+export interface ScheduleRequest {
+  channels: string[] | null;
+  content: NotificationContent;
+  ttlSeconds: number;
+  maxPerChannel: number;
+  sendAt: number;
+  repeat: import('./schedule').Repeat | null;
+  createdBy: string;
+  idempotency?: { key: string; fingerprint: string };
+}
+
+export type ScheduleResult =
+  { ok: true; scheduled: ScheduledInfo; replayed: boolean } | { ok: false; code: 'IDEMPOTENCY_CONFLICT' | 'LIMIT' };

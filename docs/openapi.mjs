@@ -53,6 +53,16 @@ const tokenQuery = {
     'Needed only for private channels.',
   schema: { type: 'string', maxLength: 512 },
 };
+const templateProps = {
+  template: { ...{ $ref: '#/components/schemas/ChannelName' }, description: 'Name of a template to fill in.' },
+  vars: {
+    type: 'object',
+    additionalProperties: { type: ['string', 'number', 'boolean'] },
+    maxProperties: 50,
+    description:
+      'Values for {{placeholders}} in the template (or in title, body and url). HTML-escaped in HTML bodies, URL-encoded in url.',
+  },
+};
 const contentProps = {
   title: { type: 'string', minLength: 1, maxLength: 255 },
   body: {
@@ -76,7 +86,7 @@ export const spec = {
   openapi: '3.1.0',
   info: {
     title: 'Notification Manager API',
-    version: '2.2.0',
+    version: '2.3.0',
     description:
       'Self-hosted notification API on Cloudflare Workers. Publish with an API key; read public channels without one. ' +
       'Private channels and scoped keys (read / publish / manage, limited to channel patterns) control who can do what. ' +
@@ -92,7 +102,9 @@ export const spec = {
     },
     { name: 'Publish', description: 'Send notifications (authenticated).' },
     { name: 'Manage', description: 'Edit and delete notifications and channels (authenticated).' },
-    { name: 'Push', description: 'Web Push (browsers, also on phones) and Telegram delivery.' },
+    { name: 'Push', description: 'Web Push (browsers, also on phones), FCM (native apps) and Telegram delivery.' },
+    { name: 'Templates', description: 'Reusable notification content with {{variables}}.' },
+    { name: 'Scheduled', description: 'Notifications sent later, once or on a repeating schedule.' },
     { name: 'Keys', description: 'Scoped API keys (master API key or panel session only).' },
     { name: 'Auth', description: 'Admin panel sessions.' },
     { name: 'Meta' },
@@ -455,6 +467,7 @@ export const spec = {
             type: 'object',
             properties: {
               webPush: { type: 'object', properties: { publicKey: { type: 'string', description: 'base64url' } } },
+              fcm: { type: 'object', properties: { enabled: { type: 'boolean' } } },
               telegram: {
                 type: 'object',
                 properties: {
@@ -543,6 +556,199 @@ export const spec = {
           200: ok({ type: 'object', properties: { unsubscribed: { type: 'boolean' } } }),
           400: errorRef('BadRequest'),
           429: errorRef('RateLimited'),
+        },
+      },
+    },
+    '/push/devices': {
+      post: {
+        tags: ['Push'],
+        operationId: 'registerDevice',
+        summary: 'Register a native app (FCM token) for channels',
+        description:
+          'For Android, iOS and Flutter apps using Firebase Cloud Messaging. Send the registration token after ' +
+          "every app start and on token refresh; it replaces the device's channel list. Same access rules as " +
+          'browsers: private channels need a token with read access. Needs the FCM_SERVICE_ACCOUNT secret.',
+        security: optionalAuth,
+        requestBody: jsonBody(
+          {
+            type: 'object',
+            required: ['token', 'platform', 'channels'],
+            additionalProperties: false,
+            properties: {
+              token: { type: 'string', description: 'FCM registration token.' },
+              platform: { type: 'string', enum: ['android', 'ios', 'web'] },
+              channels: { type: 'array', items: ref('ChannelName'), minItems: 1, maxItems: 50 },
+            },
+          },
+          { token: 'fGx…:APA91b…', platform: 'android', channels: ['my-shop'] },
+        ),
+        responses: {
+          201: ok(
+            {
+              type: 'object',
+              properties: { id: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } } },
+            },
+            { type: 'object', properties: { missing: { type: 'array', items: { type: 'string' } } } },
+            'Registered',
+          ),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          429: errorRef('RateLimited'),
+          503: errorRef('NotConfigured'),
+        },
+      },
+    },
+    '/push/devices/unregister': {
+      post: {
+        tags: ['Push'],
+        operationId: 'unregisterDevice',
+        summary: 'Remove a native app registration',
+        requestBody: jsonBody(
+          {
+            type: 'object',
+            required: ['token'],
+            additionalProperties: false,
+            properties: { token: { type: 'string' } },
+          },
+          { token: 'fGx…:APA91b…' },
+        ),
+        responses: {
+          200: ok({ type: 'object', properties: { unregistered: { type: 'boolean' } } }),
+          400: errorRef('BadRequest'),
+          429: errorRef('RateLimited'),
+        },
+      },
+    },
+    '/templates': {
+      get: {
+        tags: ['Templates'],
+        operationId: 'listTemplates',
+        summary: 'List templates',
+        ...scoped('publish'),
+        responses: {
+          200: ok({ type: 'array', items: ref('Template') }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+        },
+      },
+    },
+    '/templates/{name}': {
+      get: {
+        tags: ['Templates'],
+        operationId: 'getTemplate',
+        summary: 'Get a template and the variables it uses',
+        ...scoped('publish'),
+        parameters: [{ name: 'name', in: 'path', required: true, schema: ref('ChannelName') }],
+        responses: {
+          200: ok(ref('Template')),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
+      put: {
+        tags: ['Templates'],
+        operationId: 'putTemplate',
+        summary: 'Create or replace a template',
+        description:
+          'Placeholders: {{name}} or {{name|fallback}}, in title, body and url. Templates are shared by all channels, ' +
+          'so a scoped key needs the manage scope for "*". Changes reach every Worker instance within 30 seconds.',
+        ...scoped('manage'),
+        parameters: [{ name: 'name', in: 'path', required: true, schema: ref('ChannelName') }],
+        requestBody: jsonBody(ref('TemplateRequest'), {
+          title: 'Order {{orderId}} shipped',
+          body: 'Hi {{name|there}}, your order is on its way.',
+          format: 'text',
+          type: 'success',
+          url: 'https://shop.example/orders/{{orderId}}',
+        }),
+        responses: {
+          201: ok(ref('Template'), { type: 'object', properties: { created: { const: true } } }, 'Created'),
+          200: ok(ref('Template'), { type: 'object', properties: { created: { const: false } } }, 'Replaced'),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+        },
+      },
+      delete: {
+        tags: ['Templates'],
+        operationId: 'deleteTemplate',
+        summary: 'Delete a template',
+        ...scoped('manage'),
+        parameters: [{ name: 'name', in: 'path', required: true, schema: ref('ChannelName') }],
+        responses: {
+          200: ok({ type: 'object', properties: { deleted: { const: true } } }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
+    },
+    '/scheduled': {
+      post: {
+        tags: ['Scheduled'],
+        operationId: 'schedule',
+        summary: 'Send a notification later, once or repeatedly',
+        description:
+          'Content is prepared (and templates filled in) now; it is published at sendAt and then at every repeat. ' +
+          'The creating key is checked at every send: a revoked key cancels its schedules. Accepts Idempotency-Key.',
+        ...scoped('publish'),
+        parameters: [idempotencyHeader],
+        requestBody: jsonBody(ref('ScheduleRequest'), {
+          channel: 'team',
+          title: 'Stand-up in 10 minutes',
+          body: 'Daily stand-up at 09:30',
+          format: 'text',
+          sendAt: '2026-12-07T09:20:00+01:00',
+          repeat: { every: 'week', timezone: 'Europe/Stockholm', count: 52 },
+        }),
+        responses: {
+          201: ok(ref('Scheduled'), undefined, 'Scheduled'),
+          200: ok(ref('Scheduled'), undefined, 'Replayed by Idempotency-Key'),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          409: errorRef('Conflict'),
+        },
+      },
+      get: {
+        tags: ['Scheduled'],
+        operationId: 'listScheduled',
+        summary: 'Pending scheduled notifications, next first',
+        description: 'A scoped key sees the ones it created and those whose channels it may all publish to.',
+        ...scoped('publish'),
+        responses: {
+          200: ok({ type: 'array', items: ref('Scheduled') }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+        },
+      },
+    },
+    '/scheduled/{id}': {
+      get: {
+        tags: ['Scheduled'],
+        operationId: 'getScheduled',
+        summary: 'One scheduled notification',
+        ...scoped('publish'),
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: {
+          200: ok(ref('Scheduled')),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
+      delete: {
+        tags: ['Scheduled'],
+        operationId: 'cancelScheduled',
+        summary: 'Cancel a scheduled notification (and its repeats)',
+        ...scoped('publish'),
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: {
+          200: ok({ type: 'object', properties: { deleted: { const: true } } }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
         },
       },
     },
@@ -829,6 +1035,14 @@ export const spec = {
               },
             },
           },
+          fcm: {
+            type: 'object',
+            properties: {
+              enabled: { type: 'boolean' },
+              devices: { type: 'integer' },
+              byPlatform: { type: 'object', additionalProperties: { type: 'integer' } },
+            },
+          },
           telegram: {
             type: 'object',
             properties: {
@@ -942,19 +1156,114 @@ export const spec = {
       NotifyRequest: {
         type: 'object',
         additionalProperties: false,
-        required: ['channel', 'title', 'body'],
-        properties: { channel: ref('ChannelName'), ...contentProps },
+        required: ['channel'],
+        description: 'Give title and body, or a template (fields given here override the template).',
+        properties: { channel: ref('ChannelName'), ...contentProps, ...templateProps },
+        anyOf: [{ required: ['title', 'body'] }, { required: ['template'] }],
       },
       BroadcastRequest: {
         type: 'object',
         additionalProperties: false,
-        required: ['title', 'body'],
         properties: {
           channels: { type: 'array', items: ref('ChannelName'), minItems: 1, maxItems: 50 },
           all: { const: true, description: 'Send to every existing channel. Use instead of channels.' },
           ...contentProps,
+          ...templateProps,
         },
         oneOf: [{ required: ['channels'] }, { required: ['all'] }],
+        anyOf: [{ required: ['title', 'body'] }, { required: ['template'] }],
+      },
+      Repeat: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['every'],
+        properties: {
+          every: { type: 'string', enum: ['hour', 'day', 'week', 'month'] },
+          interval: { type: 'integer', minimum: 1, maximum: 1000, default: 1, description: 'Every N units.' },
+          timezone: {
+            type: 'string',
+            default: 'UTC',
+            description:
+              'IANA zone, e.g. Europe/Stockholm. Days, weeks and months keep the local time across daylight saving changes.',
+          },
+          count: { type: 'integer', minimum: 1, description: 'Total number of sends, the first one included.' },
+          until: { type: ['integer', 'string'], description: 'Last allowed send time: Unix ms or ISO 8601.' },
+        },
+      },
+      ScheduleRequest: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['sendAt'],
+        properties: {
+          channel: ref('ChannelName'),
+          channels: { type: 'array', items: ref('ChannelName'), minItems: 1, maxItems: 50 },
+          all: { const: true, description: 'Every channel the caller may publish to, resolved at each send.' },
+          ...contentProps,
+          ...templateProps,
+          sendAt: {
+            type: ['integer', 'string'],
+            description: 'Unix ms or ISO 8601 with an offset (2026-12-24T09:00:00+01:00). At most 366 days ahead.',
+          },
+          repeat: ref('Repeat'),
+        },
+        oneOf: [{ required: ['channel'] }, { required: ['channels'] }, { required: ['all'] }],
+        anyOf: [{ required: ['title', 'body'] }, { required: ['template'] }],
+      },
+      Scheduled: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', example: 'sch_x1y2z3' },
+          channels: { type: ['array', 'null'], items: { type: 'string' }, description: 'null: all channels.' },
+          title: { type: 'string' },
+          body: { type: 'string' },
+          bodyText: { type: 'string' },
+          type: ref('NotificationType'),
+          url: { type: 'string' },
+          data: { type: 'object', additionalProperties: true },
+          ttl: { type: 'integer', description: 'Seconds each sent notification lives.' },
+          sendAt: { type: 'integer', description: 'Next send (Unix ms).' },
+          repeat: { oneOf: [ref('Repeat'), { type: 'null' }] },
+          sentCount: { type: 'integer' },
+          lastSentAt: { type: ['integer', 'null'] },
+          createdAt: { type: 'integer' },
+          createdBy: { type: 'string', description: '"admin" or the id of the key that created it.' },
+        },
+      },
+      TemplateRequest: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['title', 'body'],
+        properties: {
+          description: { type: 'string', maxLength: 500 },
+          title: { type: 'string', minLength: 1, maxLength: 255 },
+          body: { type: 'string', minLength: 1, maxLength: 10000 },
+          format: { type: 'string', enum: ['html', 'text'], default: 'html' },
+          type: ref('NotificationType'),
+          url: { type: 'string', maxLength: 2048, description: 'http(s) URL; placeholders allowed.' },
+          data: { type: 'object', additionalProperties: true },
+          ttl: { type: 'integer', minimum: 60 },
+        },
+      },
+      Template: {
+        type: 'object',
+        properties: {
+          name: ref('ChannelName'),
+          description: { type: ['string', 'null'] },
+          title: { type: 'string' },
+          body: { type: 'string', description: 'Stored as written; sanitized after filling in.' },
+          format: { type: 'string', enum: ['html', 'text'] },
+          type: ref('NotificationType'),
+          url: { type: ['string', 'null'] },
+          data: { type: ['object', 'null'] },
+          ttl: { type: ['integer', 'null'] },
+          variables: {
+            type: 'array',
+            items: { type: 'object', properties: { name: { type: 'string' }, required: { type: 'boolean' } } },
+            description: 'Placeholders used; required is false when every use has a {{name|fallback}}.',
+          },
+          createdAt: { type: 'integer' },
+          updatedAt: { type: 'integer' },
+        },
       },
       BroadcastResult: {
         type: 'object',
