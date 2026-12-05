@@ -1,58 +1,111 @@
 """
-Cloudflare Worker Notification API — Python Client SDK
+Notification Manager API — Python SDK (v2)
 
-Read-only client for polling notifications from a channel.
-No API key required — GET /notifications/:channel is public.
+Standard library only. Python 3.9+.
 
-Requirements: Python 3.9+ (stdlib only, no third-party deps)
+Reading is public; writing needs an API key.
 
-Usage:
+Keep a local copy of several channels in sync (one request per poll):
+
     from notification_client import NotificationClient
 
     client = NotificationClient("https://your-worker.workers.dev")
-    page   = client.get_notifications("my-app", limit=10)
-    for n in page.notifications:
-        print(n.title, n.body)
+    sync = client.sync(["my-shop", "server-alerts"])
+    result = sync.sync()
+    for n in result.notifications:
+        print(n.title, n.body_text)
+    # later: wait result.poll_after seconds, then call sync.sync() again
+
+Publish (server side):
+
+    admin = NotificationClient(url, api_key=os.environ["API_KEY"])
+    admin.notify("my-shop", "New order", "Order #1042", format="text", idempotency_key="order-1042")
 """
 
 from __future__ import annotations
 
 import json
+import socket
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Generator, Literal, Optional
+from typing import Any, Callable, Dict, Generator, Iterable, List, Literal, Optional
 
+__all__ = [
+    "NotificationClient",
+    "FeedSync",
+    "Notification",
+    "FeedResult",
+    "SyncResult",
+    "NotificationPage",
+    "PageMeta",
+    "NotificationAPIError",
+]
 
+SDK_VERSION = "2.0.0"
 NotificationType = Literal["info", "success", "warning", "error"]
+
+_UNSET: Any = object()
 
 
 # ─── Data classes ──────────────────────────────────────────────────────────────
+
 
 @dataclass(frozen=True)
 class Notification:
     id: str
     channel: str
     title: str
-    body: str
-    type: NotificationType
-    created_at: int              # Unix ms
-    expires_at: int              # Unix ms
-    data: dict[str, Any] = field(default_factory=dict)
+    body: str  # sanitized HTML
+    body_text: str  # plain-text version of body
+    type: str
+    created_at: int  # Unix ms
+    updated_at: int  # Unix ms
+    expires_at: int  # Unix ms
+    url: Optional[str] = None
+    data: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "Notification":
+    def from_dict(cls, d: Dict[str, Any]) -> "Notification":
         return cls(
-            id         = d["id"],
-            channel    = d["channel"],
-            title      = d["title"],
-            body       = d["body"],
-            type       = d["type"],
-            created_at = d["createdAt"],
-            expires_at = d["expiresAt"],
-            data       = d.get("data") or {},
+            id=d["id"],
+            channel=d["channel"],
+            title=d["title"],
+            body=d["body"],
+            body_text=d.get("bodyText", ""),
+            type=d["type"],
+            created_at=d["createdAt"],
+            updated_at=d.get("updatedAt", d["createdAt"]),
+            expires_at=d["expiresAt"],
+            url=d.get("url"),
+            data=d.get("data") or {},
         )
+
+    def to_dict(self) -> Dict[str, Any]:
+        """API-shaped dict (camelCase), handy for JSON persistence."""
+        d: Dict[str, Any] = {
+            "id": self.id,
+            "channel": self.channel,
+            "title": self.title,
+            "body": self.body,
+            "bodyText": self.body_text,
+            "type": self.type,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+            "expiresAt": self.expires_at,
+        }
+        if self.url is not None:
+            d["url"] = self.url
+        if self.data:
+            d["data"] = self.data
+        return d
+
+    @property
+    def is_expired(self) -> bool:
+        return self.expires_at <= int(time.time() * 1000)
 
 
 @dataclass(frozen=True)
@@ -62,196 +115,482 @@ class PageMeta:
     has_more: bool
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "PageMeta":
-        return cls(
-            count    = d.get("count", 0),
-            cursor   = d.get("cursor"),
-            has_more = d.get("hasMore", False),
-        )
+    def from_dict(cls, d: Dict[str, Any]) -> "PageMeta":
+        return cls(count=d.get("count", 0), cursor=d.get("cursor"), has_more=d.get("hasMore", False))
 
 
 @dataclass(frozen=True)
 class NotificationPage:
-    notifications: list[Notification]
+    notifications: List[Notification]
     meta: PageMeta
+
+
+@dataclass(frozen=True)
+class FeedResult:
+    items: List[Notification]
+    deleted: List[Dict[str, str]]  # {"channel", "id", "reason"}
+    cleared: List[Dict[str, str]]  # {"channel", "reason"}
+    cursor: str
+    has_more: bool
+    reset: bool
+    missing: List[str]
+    poll_after: int
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    notifications: List[Notification]  # active, newest first
+    added: List[Notification]
+    updated: List[Notification]
+    removed: List[str]  # ids
+    changed: bool
+    poll_after: int
+    missing: List[str]
 
 
 # ─── Exception ─────────────────────────────────────────────────────────────────
 
+
 class NotificationAPIError(Exception):
-    def __init__(self, code: str, message: str, http_status: int = 0) -> None:
+    """Raised for API errors (code from the server) and for TIMEOUT / NETWORK_ERROR / PARSE_ERROR."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        http_status: int = 0,
+        details: Optional[List[Dict[str, str]]] = None,
+        retry_after: Optional[int] = None,
+    ) -> None:
         super().__init__(f"[{code}] {message}")
-        self.code        = code
-        self.message     = message
+        self.code = code
+        self.message = message
         self.http_status = http_status
+        self.status = http_status
+        self.details = details or []
+        self.retry_after = retry_after
 
 
 # ─── Client ────────────────────────────────────────────────────────────────────
 
+
 class NotificationClient:
-    """
-    Read-only client for the Cloudflare Worker Notification API.
-    No credentials needed — notification reads are public.
-    """
-
-    def __init__(self, base_url: str, timeout: float = 10.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: Optional[str] = None,
+        timeout: float = 15.0,
+        user_agent: str = f"cf-notifications-python/{SDK_VERSION}",
+    ) -> None:
+        if not base_url:
+            raise ValueError("base_url is required")
         self._base_url = base_url.rstrip("/")
-        self._timeout  = timeout
+        self._api_key = api_key
+        self._timeout = timeout
+        self._user_agent = user_agent
 
-    # ─── Read operations ─────────────────────────────────────────────────────
+    # ─── Reading (public) ─────────────────────────────────────────────────────
+
+    def feed(self, channels: Iterable[str], since: Optional[str] = None, limit: Optional[int] = None) -> FeedResult:
+        """Incremental sync for up to 50 channels: a snapshot without `since`, only changes with it."""
+        chans = list(channels)
+        if not chans:
+            raise ValueError("channels must not be empty")
+        params: Dict[str, Any] = {"channels": ",".join(chans)}
+        if since:
+            params["since"] = since
+        if limit:
+            params["limit"] = limit
+        res = self._request("GET", "/feed?" + urllib.parse.urlencode(params))
+        data, meta = res.get("data", {}), res.get("meta", {})
+        return FeedResult(
+            items=[Notification.from_dict(n) for n in data.get("items", [])],
+            deleted=list(data.get("deleted", [])),
+            cleared=list(data.get("cleared", [])),
+            cursor=str(meta.get("cursor", "")),
+            has_more=bool(meta.get("hasMore", False)),
+            reset=bool(meta.get("reset", False)),
+            missing=list(meta.get("missing", [])),
+            poll_after=int(meta.get("pollAfter", 60)),
+        )
+
+    def sync(self, channels: Iterable[str], state: Optional[Dict[str, Any]] = None, limit: int = 50) -> "FeedSync":
+        return FeedSync(self, channels, state=state, limit=limit)
 
     def get_notifications(
         self,
         channel: str,
-        type: NotificationType | None = None,
+        type: Optional[str] = None,
         limit: int = 20,
-        order: Literal["asc", "desc"] = "desc",
-        cursor: str | None = None,
+        order: str = "desc",
+        cursor: Optional[str] = None,
     ) -> NotificationPage:
-        """List notifications for a channel (paginated)."""
-        params: dict[str, Any] = {"limit": limit, "order": order}
+        """One page of a channel."""
+        params: Dict[str, Any] = {"limit": limit, "order": order}
         if type:
             params["type"] = type
         if cursor:
             params["cursor"] = cursor
-
-        qs   = urllib.parse.urlencode(params)
-        path = f"/notifications/{channel}?{qs}"
-
-        result = self._request(path)
+        res = self._request("GET", f"/notifications/{_q(channel)}?" + urllib.parse.urlencode(params))
         return NotificationPage(
-            notifications=[Notification.from_dict(n) for n in result.get("data", [])],
-            meta=PageMeta.from_dict(result.get("meta", {})),
+            notifications=[Notification.from_dict(n) for n in res.get("data", [])],
+            meta=PageMeta.from_dict(res.get("meta", {})),
         )
 
     def get_notification(self, channel: str, notification_id: str) -> Notification:
-        """Fetch a single notification by ID."""
-        result = self._request(f"/notifications/{channel}/{notification_id}")
-        return Notification.from_dict(result["data"])
-
-    # ─── Multi-channel ────────────────────────────────────────────────────────
-
-    def get_notifications_from_channels(
-        self,
-        channels: list[str],
-        type: NotificationType | None = None,
-        limit: int = 20,
-        order: Literal["asc", "desc"] = "desc",
-        max_workers: int = 8,
-    ) -> list[Notification]:
-        """
-        Fetch notifications from multiple channels in parallel using threads,
-        then merge and sort by createdAt descending.
-
-        :param channels:    List of channel names to fetch from.
-        :param type:        Optional type filter applied to every channel.
-        :param limit:       Per-channel limit (1-100).
-        :param max_workers: Max parallel threads (default 8).
-        :returns:           Flat list of Notification objects, newest first.
-        :raises NotificationAPIError: if every channel request fails.
-        """
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        if not channels:
-            return []
-
-        def fetch_one(channel: str) -> list[Notification]:
-            page = self.get_notifications(channel, type=type, limit=limit, order=order)
-            return page.notifications
-
-        results: list[Notification] = []
-        errors:  list[str]          = []
-
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(channels))) as pool:
-            future_to_channel = {pool.submit(fetch_one, ch): ch for ch in channels}
-
-            for future in as_completed(future_to_channel):
-                channel = future_to_channel[future]
-                try:
-                    results.extend(future.result())
-                except NotificationAPIError as exc:
-                    errors.append(f"[{channel}] {exc}")
-
-        if not results and errors:
-            raise NotificationAPIError("MULTI_CHANNEL_ERROR", "; ".join(errors))
-
-        results.sort(key=lambda n: n.created_at, reverse=True)
-        return results
-
-    # ─── Pagination helper ────────────────────────────────────────────────────
+        res = self._request("GET", f"/notifications/{_q(channel)}/{_q(notification_id)}")
+        return Notification.from_dict(res["data"])
 
     def iterate_notifications(
-        self,
-        channel: str,
-        type: NotificationType | None = None,
-        order: Literal["asc", "desc"] = "desc",
+        self, channel: str, type: Optional[str] = None, order: str = "desc"
     ) -> Generator[Notification, None, None]:
-        """Yield all notifications for a channel, fetching pages automatically."""
-        cursor: str | None = None
-
+        """Every notification of a channel, page by page."""
+        cursor: Optional[str] = None
         while True:
             page = self.get_notifications(channel, type=type, limit=100, order=order, cursor=cursor)
             yield from page.notifications
-
             if not page.meta.has_more or not page.meta.cursor:
                 break
             cursor = page.meta.cursor
 
-    # ─── HTTP transport ───────────────────────────────────────────────────────
+    def get_notifications_from_channels(
+        self, channels: List[str], type: Optional[str] = None, limit: int = 50, **_ignored: Any
+    ) -> List[Notification]:
+        """Newest notifications of several channels in one /feed request, newest first."""
+        if not channels:
+            return []
+        result = self.feed(channels, limit=min(limit, 100))
+        items = [n for n in result.items if not type or n.type == type]
+        return sorted(items, key=lambda n: n.created_at, reverse=True)
 
-    def _request(self, path: str) -> dict[str, Any]:
-        url = self._base_url + path
-        req = urllib.request.Request(
-            url,
-            headers={"Accept": "application/json", "User-Agent": "cf-notifications-python-sdk/1.0"},
+    def health(self) -> Dict[str, Any]:
+        return self._request("GET", "/health")["data"]
+
+    # ─── Writing (API key required) ───────────────────────────────────────────
+
+    def notify(
+        self,
+        channel: str,
+        title: str,
+        body: str,
+        *,
+        format: Optional[str] = None,
+        type: Optional[str] = None,
+        url: Optional[str] = None,
+        data: Optional[Dict[str, Any]] = None,
+        ttl: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Notification:
+        payload = _content(title, body, format, type, url, data, ttl)
+        payload["channel"] = channel
+        res = self._request("POST", "/notify", payload, auth=True, idempotency_key=idempotency_key)
+        return Notification.from_dict(res["data"])
+
+    def broadcast(
+        self,
+        title: str,
+        body: str,
+        *,
+        channels: Optional[List[str]] = None,
+        all: bool = False,
+        format: Optional[str] = None,
+        type: Optional[str] = None,
+        url: Optional[str] = None,
+        data: Optional[Dict[str, Any]] = None,
+        ttl: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Sends to `channels` or, with all=True, to every channel. Returns {sent, channels, notifications}."""
+        if bool(channels) == bool(all):
+            raise ValueError("pass either channels=[...] or all=True")
+        payload = _content(title, body, format, type, url, data, ttl)
+        if all:
+            payload["all"] = True
+        else:
+            payload["channels"] = list(channels or [])
+        return self._request("POST", "/broadcast", payload, auth=True, idempotency_key=idempotency_key)["data"]
+
+    def update_notification(
+        self,
+        channel: str,
+        notification_id: str,
+        *,
+        title: Any = _UNSET,
+        body: Any = _UNSET,
+        format: Any = _UNSET,
+        type: Any = _UNSET,
+        url: Any = _UNSET,
+        data: Any = _UNSET,
+    ) -> Notification:
+        """Pass only what changes. url=None or data=None removes them."""
+        patch = {
+            k: v
+            for k, v in {"title": title, "body": body, "format": format, "type": type, "url": url, "data": data}.items()
+            if v is not _UNSET
+        }
+        res = self._request(
+            "PATCH", f"/notifications/{_q(channel)}/{_q(notification_id)}", patch, auth=True
         )
+        return Notification.from_dict(res["data"])
 
+    def delete_notification(self, channel: str, notification_id: str) -> None:
+        self._request("DELETE", f"/notifications/{_q(channel)}/{_q(notification_id)}", auth=True)
+
+    def clear_channel(self, channel: str) -> int:
+        return self._request("DELETE", f"/notifications/{_q(channel)}", auth=True)["data"]["deleted"]
+
+    def list_channels(self) -> List[Dict[str, Any]]:
+        return self._request("GET", "/channels", auth=True)["data"]
+
+    def create_channel(self, name: str) -> Dict[str, Any]:
+        return self._request("POST", "/channels", {"name": name}, auth=True)["data"]
+
+    def delete_channel(self, name: str) -> int:
+        return self._request("DELETE", f"/channels/{_q(name)}", auth=True)["data"]["notificationsRemoved"]
+
+    def channel_stats(self, name: str) -> Dict[str, Any]:
+        return self._request("GET", f"/channels/{_q(name)}/stats", auth=True)["data"]
+
+    # ─── Transport ────────────────────────────────────────────────────────────
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        auth: bool = False,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        headers = {"Accept": "application/json", "User-Agent": self._user_agent}
+        if auth:
+            if not self._api_key:
+                raise NotificationAPIError("UNAUTHORIZED", "This method needs api_key in the client")
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+
+        req = urllib.request.Request(self._base_url + path, data=data, method=method, headers=headers)
+        status = 0
+        retry_after: Optional[int] = None
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                raw = resp.read().decode()
+                status = resp.status
+                raw = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            raw    = exc.read().decode()
             status = exc.code
+            retry_after = _retry_after(exc.headers.get("Retry-After") if exc.headers else None)
             try:
-                payload = json.loads(raw)
-                err     = payload.get("error", {})
-                raise NotificationAPIError(
-                    err.get("code", "UNKNOWN"),
-                    err.get("message", f"HTTP {status}"),
-                    http_status=status,
-                ) from exc
-            except (json.JSONDecodeError, KeyError):
-                raise NotificationAPIError("HTTP_ERROR", raw or f"HTTP {status}", status) from exc
+                raw = exc.read().decode("utf-8")
+            except (socket.timeout, TimeoutError) as err:
+                raise NotificationAPIError("TIMEOUT", f"Timed out after {self._timeout}s", status) from err
         except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+                raise NotificationAPIError("TIMEOUT", f"Timed out after {self._timeout}s") from exc
             raise NotificationAPIError("NETWORK_ERROR", str(exc.reason)) from exc
+        except (socket.timeout, TimeoutError) as exc:
+            raise NotificationAPIError("TIMEOUT", f"Timed out after {self._timeout}s") from exc
+        except OSError as exc:
+            raise NotificationAPIError("NETWORK_ERROR", str(exc)) from exc
 
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise NotificationAPIError("PARSE_ERROR", f"Invalid JSON: {raw[:200]}") from exc
-
-        if not payload.get("success"):
-            err = payload.get("error", {})
-            raise NotificationAPIError(err.get("code", "UNKNOWN"), err.get("message", "Unknown error"))
-
+            raise NotificationAPIError(
+                "PARSE_ERROR", f"Invalid JSON (HTTP {status}): {raw[:200]}", status, retry_after=retry_after
+            ) from exc
+        if not isinstance(payload, dict) or not payload.get("success"):
+            err = payload.get("error") if isinstance(payload, dict) else None
+            err = err if isinstance(err, dict) else {}
+            raise NotificationAPIError(
+                err.get("code", "UNKNOWN"),
+                err.get("message", f"HTTP {status}"),
+                status,
+                details=err.get("details"),
+                retry_after=retry_after,
+            )
         return payload
 
 
-# ─── CLI ─────────────────────────────────────────────────────────────────────
+# ─── FeedSync ──────────────────────────────────────────────────────────────────
+
+
+class FeedSync:
+    """
+    Keeps a local, consistent copy of channels using /feed.
+
+    Save `export_state()` (it is JSON-serializable) and pass it back as `state`
+    to resume after a restart without downloading everything again.
+    """
+
+    def __init__(
+        self,
+        client: NotificationClient,
+        channels: Iterable[str],
+        state: Optional[Dict[str, Any]] = None,
+        limit: int = 50,
+    ) -> None:
+        self.client = client
+        self.channels = sorted(set(channels))
+        if not self.channels:
+            raise ValueError("channels must not be empty")
+        self.limit = limit
+        self._items: Dict[str, Notification] = {}
+        self._cursor: Optional[str] = None
+        self.poll_after = 60
+        self.missing: List[str] = []
+        if state and sorted(state.get("channels", [])) == self.channels:
+            self._cursor = state.get("cursor")
+            for d in state.get("items", []):
+                n = Notification.from_dict(d)
+                self._items[n.id] = n
+
+    @property
+    def cursor(self) -> Optional[str]:
+        return self._cursor
+
+    @property
+    def notifications(self) -> List[Notification]:
+        """Active notifications, newest first."""
+        now = int(time.time() * 1000)
+        return sorted((n for n in self._items.values() if n.expires_at > now), key=lambda n: n.created_at, reverse=True)
+
+    def export_state(self) -> Dict[str, Any]:
+        return {
+            "version": 1,
+            "channels": self.channels,
+            "cursor": self._cursor,
+            "items": [n.to_dict() for n in self._items.values()],
+        }
+
+    def sync(self) -> SyncResult:
+        """Fetches all pending changes (following has_more) and applies them."""
+        before = dict(self._items)
+        rounds = 0
+        while True:
+            page = self.client.feed(self.channels, since=self._cursor, limit=self.limit)
+            self._apply(page)
+            rounds += 1
+            if not page.has_more or rounds >= 50:
+                break
+
+        now = int(time.time() * 1000)
+        for nid in [nid for nid, n in self._items.items() if n.expires_at <= now]:
+            del self._items[nid]
+        self.poll_after = page.poll_after
+        self.missing = page.missing
+
+        added = [n for nid, n in self._items.items() if nid not in before]
+        updated = [n for nid, n in self._items.items() if nid in before and before[nid].updated_at != n.updated_at]
+        removed = [nid for nid in before if nid not in self._items]
+        return SyncResult(
+            notifications=self.notifications,
+            added=added,
+            updated=updated,
+            removed=removed,
+            changed=bool(added or updated or removed),
+            poll_after=self.poll_after,
+            missing=self.missing,
+        )
+
+    def _apply(self, page: FeedResult) -> None:
+        if page.reset or self._cursor is None:
+            self._items.clear()
+        for c in page.cleared:
+            for nid in [nid for nid, n in self._items.items() if n.channel == c["channel"]]:
+                del self._items[nid]
+        for d in page.deleted:
+            self._items.pop(d["id"], None)
+        for n in page.items:
+            self._items[n.id] = n
+        self._cursor = page.cursor
+
+    def run_forever(
+        self,
+        on_change: Callable[[SyncResult], None],
+        on_error: Optional[Callable[[Exception], None]] = None,
+        stop: Optional[threading.Event] = None,
+    ) -> None:
+        """
+        Blocking loop: syncs, calls `on_change` on the first sync and whenever something
+        changed, waits `poll_after` seconds, honours Retry-After and backs off on errors
+        (1, 2, 4 … 15 minutes). Set the `stop` event to end it.
+        """
+        stop = stop or threading.Event()
+        first = True
+        failures = 0
+        while not stop.is_set():
+            try:
+                result = self.sync()
+                failures = 0
+                if first or result.changed:
+                    on_change(result)
+                first = False
+                wait = result.poll_after
+            except NotificationAPIError as exc:
+                failures += 1
+                if on_error:
+                    on_error(exc)
+                wait = exc.retry_after if exc.retry_after else min(60 * 2 ** (failures - 1), 900)
+            stop.wait(wait)
+
+
+# ─── Helpers ───────────────────────────────────────────────────────────────────
+
+
+def _q(segment: str) -> str:
+    return urllib.parse.quote(str(segment), safe="")
+
+
+def _retry_after(value: Optional[str]) -> Optional[int]:
+    try:
+        return int(value) if value else None
+    except ValueError:
+        return None
+
+
+def _content(
+    title: str,
+    body: str,
+    format: Optional[str],
+    type: Optional[str],
+    url: Optional[str],
+    data: Optional[Dict[str, Any]],
+    ttl: Optional[int],
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {"title": title, "body": body}
+    for key, value in (("format", format), ("type", type), ("url", url), ("data", data), ("ttl", ttl)):
+        if value is not None:
+            payload[key] = value
+    return payload
+
+
+# ─── CLI ───────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="CF Notifications CLI")
-    parser.add_argument("--url",     required=True, help="API base URL")
-    parser.add_argument("--channel", required=True)
-    parser.add_argument("--limit",   type=int, default=20)
-    parser.add_argument("--type",    choices=["info", "success", "warning", "error"])
+    parser = argparse.ArgumentParser(description="Notification Manager CLI")
+    parser.add_argument("--url", required=True, help="API base URL")
+    parser.add_argument("--channel", required=True, action="append", help="repeat for several channels")
+    parser.add_argument("--watch", action="store_true", help="keep syncing and print changes")
+    args = parser.parse_args()
 
-    args   = parser.parse_args()
-    client = NotificationClient(args.url)
-    page   = client.get_notifications(args.channel, type=args.type, limit=args.limit)
+    feed_sync = NotificationClient(args.url).sync(args.channel)
 
-    for n in page.notifications:
-        print(f"[{n.type.upper()}] {n.title}: {n.body}")
-    print(f"\n{page.meta.count} notifications, hasMore={page.meta.has_more}")
+    def show(result: SyncResult) -> None:
+        for n in result.added + result.updated:
+            print(f"[{n.type.upper()}] {n.channel}: {n.title} — {n.body_text}")
+        for nid in result.removed:
+            print(f"(removed {nid})")
+
+    if args.watch:
+        try:
+            feed_sync.run_forever(show, on_error=lambda e: print(f"error: {e}"))
+        except KeyboardInterrupt:
+            pass
+    else:
+        show(feed_sync.sync())

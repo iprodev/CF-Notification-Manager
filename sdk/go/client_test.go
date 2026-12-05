@@ -1,0 +1,205 @@
+package cfnotifications
+
+// End-to-end tests run against a Worker when NM_BASE_URL and NM_API_KEY are set
+// (see sdk/e2e/run.sh); the other tests always run.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestTimeoutIsAPIError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+	}))
+	defer srv.Close()
+	_, _, err := New(srv.URL, WithTimeout(50*time.Millisecond)).Health(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != "TIMEOUT" {
+		t.Fatalf("want TIMEOUT, got %v", err)
+	}
+}
+
+func TestWithTimeoutDoesNotMutateSharedClient(t *testing.T) {
+	shared := &http.Client{Timeout: time.Minute}
+	New("http://x", WithHTTPClient(shared), WithTimeout(time.Second))
+	if shared.Timeout != time.Minute {
+		t.Fatal("shared client was modified")
+	}
+}
+
+func TestPatchEncodesNulls(t *testing.T) {
+	var got map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		fmt.Fprint(w, `{"success":true,"data":{"id":"1"}}`)
+	}))
+	defer srv.Close()
+	_, err := New(srv.URL, WithAPIKey("k")).UpdateNotification(context.Background(), "c", "1",
+		Patch{Title: String("T"), RemoveURL: true, RemoveData: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["title"] != "T" || got["url"] != nil || got["data"] != nil || len(got) != 3 {
+		t.Fatalf("unexpected patch body: %v", got)
+	}
+	if _, ok := got["url"]; !ok {
+		t.Fatal("url: null missing")
+	}
+}
+
+func TestWritesNeedAPIKey(t *testing.T) {
+	_, err := New("http://x").Notify(context.Background(), NotifyInput{Channel: "a", Title: "t", Body: "b"}, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != "UNAUTHORIZED" {
+		t.Fatalf("want UNAUTHORIZED, got %v", err)
+	}
+}
+
+func e2e(t *testing.T) (*Client, *Client) {
+	base := os.Getenv("NM_BASE_URL")
+	if base == "" {
+		t.Skip("NM_BASE_URL not set")
+	}
+	return New(base, WithAPIKey(os.Getenv("NM_API_KEY"))), New(base)
+}
+
+func uniq() string { return fmt.Sprintf("go-%d", time.Now().UnixNano()) }
+
+func TestEndToEnd(t *testing.T) {
+	admin, reader := e2e(t)
+	ctx := context.Background()
+	a, b := uniq(), uniq()+"b"
+
+	sync := reader.NewFeedSync([]string{a, b}, nil)
+	r, err := sync.Sync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Notifications) != 0 || len(r.Missing) != 2 {
+		t.Fatalf("unexpected first sync: %+v", r)
+	}
+
+	in := NotifyInput{Channel: a, Title: "One", Body: "first\nsecond", Format: "text", Data: map[string]interface{}{"n": 1}}
+	n1, err := admin.Notify(ctx, in, &WriteOptions{IdempotencyKey: "k-" + a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := admin.Notify(ctx, in, &WriteOptions{IdempotencyKey: "k-" + a})
+	if err != nil || again.ID != n1.ID {
+		t.Fatalf("idempotent retry: %v %v", again, err)
+	}
+	if n1.BodyText != "first\nsecond" {
+		t.Fatalf("bodyText = %q", n1.BodyText)
+	}
+
+	sent, err := admin.Broadcast(ctx, BroadcastInput{Channels: []string{a, b}, Title: "Two", Body: "<b>bold</b><script>x()</script>"}, nil)
+	if err != nil || sent.Sent != 2 {
+		t.Fatalf("broadcast: %+v %v", sent, err)
+	}
+
+	r, err = sync.Sync(ctx)
+	if err != nil || len(r.Added) != 3 || r.PollAfter != 5 {
+		t.Fatalf("sync after publish: %+v %v", r, err)
+	}
+	for _, n := range r.Notifications {
+		if strings.Contains(n.Body, "script") {
+			t.Fatal("body not sanitized")
+		}
+	}
+
+	if _, err := admin.UpdateNotification(ctx, a, n1.ID, Patch{Title: String("One!"), RemoveData: true}); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = sync.Sync(ctx)
+	if len(r.Updated) != 1 || r.Updated[0].Title != "One!" || r.Updated[0].Data != nil {
+		t.Fatalf("update not seen: %+v", r.Updated)
+	}
+
+	if err := admin.DeleteNotification(ctx, a, n1.ID); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = sync.Sync(ctx)
+	if len(r.Removed) != 1 || r.Removed[0] != n1.ID {
+		t.Fatalf("delete not seen: %+v", r.Removed)
+	}
+
+	if n, err := admin.ClearChannel(ctx, b); err != nil || n != 1 {
+		t.Fatalf("clear: %d %v", n, err)
+	}
+	r, _ = sync.Sync(ctx)
+	if len(r.Removed) != 1 || len(r.Notifications) != 1 {
+		t.Fatalf("clear not seen: %+v", r)
+	}
+
+	// Resume from JSON state.
+	raw, _ := json.Marshal(sync.State())
+	var st FeedSyncState
+	_ = json.Unmarshal(raw, &st)
+	resumed := reader.NewFeedSync([]string{b, a}, &FeedSyncOptions{State: &st})
+	if len(resumed.Notifications()) != 1 {
+		t.Fatal("state not restored")
+	}
+	if r, err := resumed.Sync(ctx); err != nil || r.Changed {
+		t.Fatalf("resumed sync: %+v %v", r, err)
+	}
+
+	page, err := reader.GetNotifications(ctx, a, &GetNotificationsOptions{Limit: 10})
+	if err != nil || len(page.Notifications) != 1 {
+		t.Fatalf("page: %+v %v", page, err)
+	}
+	count := 0
+	_ = reader.IterateNotifications(ctx, a, nil, func(Notification) error { count++; return nil })
+	merged, _ := reader.GetNotificationsFromChannels(ctx, []string{a, b}, nil)
+	if count != 1 || len(merged.Notifications) != 1 {
+		t.Fatalf("iterate=%d merged=%d", count, len(merged.Notifications))
+	}
+
+	stats, err := admin.ChannelStats(ctx, a)
+	if err != nil || stats.Total != 1 {
+		t.Fatalf("stats: %+v %v", stats, err)
+	}
+	if removed, err := admin.DeleteChannel(ctx, a); err != nil || removed != 1 {
+		t.Fatalf("delete channel: %d %v", removed, err)
+	}
+	if r, _ := sync.Sync(ctx); len(r.Notifications) != 0 {
+		t.Fatal("channel deletion not seen")
+	}
+}
+
+func TestEndToEndErrors(t *testing.T) {
+	admin, _ := e2e(t)
+	ctx := context.Background()
+	_, err := admin.Notify(ctx, NotifyInput{Channel: "BAD NAME", Title: "t", Body: "b"}, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_CHANNEL" || apiErr.HTTPStatus != 400 {
+		t.Fatalf("want INVALID_CHANNEL, got %v", err)
+	}
+	_, err = admin.Notify(ctx, NotifyInput{Channel: "ok", Title: "", Body: "b"}, nil)
+	if !errors.As(err, &apiErr) || len(apiErr.Details) == 0 || apiErr.Details[0].Path != "title" {
+		t.Fatalf("want details for title, got %v", err)
+	}
+}
+
+func TestWatchStops(t *testing.T) {
+	admin, reader := e2e(t)
+	ch := uniq()
+	if _, err := admin.Notify(context.Background(), NotifyInput{Channel: ch, Title: "Watched", Body: "x", Format: "text"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var got *SyncResult
+	err := reader.NewFeedSync([]string{ch}, nil).Watch(ctx, func(r *SyncResult) { got = r; cancel() }, nil)
+	if !errors.Is(err, context.Canceled) || got == nil || got.Notifications[0].Title != "Watched" {
+		t.Fatalf("watch: %v %+v", err, got)
+	}
+}

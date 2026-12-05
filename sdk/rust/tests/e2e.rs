@@ -1,0 +1,174 @@
+//! End-to-end tests need NM_BASE_URL and NM_API_KEY (see sdk/e2e/run.sh); the others always run.
+
+use cf_notifications::{Content, FeedSyncState, NotificationClient, NotificationType, Patch, Target};
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn uniq() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    format!("rs-{nanos:x}")
+}
+
+/// Serves one request and returns its raw text.
+async fn one_shot(response_body: &'static str, delay: Duration) -> (String, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let mut raw = String::new();
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            raw.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if let Some(idx) = raw.find("\r\n\r\n") {
+                let len = raw[..idx]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if raw.len() >= idx + 4 + len {
+                    break;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        tokio::time::sleep(delay).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        raw
+    });
+    (url, handle)
+}
+
+#[tokio::test]
+async fn timeout_is_reported() {
+    let (url, _h) = one_shot("{}", Duration::from_secs(3)).await;
+    let client = NotificationClient::builder(url).timeout(Duration::from_millis(200)).build();
+    let err = client.health().await.unwrap_err();
+    assert_eq!(err.code, "TIMEOUT");
+}
+
+#[tokio::test]
+async fn patch_sends_nulls() {
+    let body = r#"{"success":true,"data":{"id":"1","channel":"c","title":"T","body":"b","createdAt":1,"expiresAt":2}}"#;
+    let (url, handle) = one_shot(body, Duration::ZERO).await;
+    let client = NotificationClient::builder(url).api_key("k").build();
+    client
+        .update_notification(
+            "c",
+            "1",
+            Patch { title: Some("T".into()), remove_url: true, remove_data: true, ..Default::default() },
+        )
+        .await
+        .unwrap();
+    let raw = handle.await.unwrap();
+    assert!(raw.starts_with("PATCH /notifications/c/1 "));
+    let sent: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(sent, json!({"title": "T", "url": null, "data": null}));
+}
+
+#[tokio::test]
+async fn writes_need_api_key() {
+    let err =
+        NotificationClient::new("http://127.0.0.1:9").notify("a", Content::new("t", "b"), None).await.unwrap_err();
+    assert_eq!(err.code, "UNAUTHORIZED");
+}
+
+#[tokio::test]
+async fn end_to_end() {
+    let Ok(base) = std::env::var("NM_BASE_URL") else { return };
+    if base.is_empty() {
+        return;
+    }
+    let admin = NotificationClient::builder(&base).api_key(std::env::var("NM_API_KEY").unwrap()).build();
+    let reader = NotificationClient::new(&base);
+    let (a, b) = (uniq(), format!("{}b", uniq()));
+
+    let mut sync = reader.sync(&[&a, &b]);
+    let r = sync.sync().await.unwrap();
+    assert!(r.notifications.is_empty());
+    assert_eq!(r.missing.len(), 2);
+
+    let mut data = Map::new();
+    data.insert("n".into(), json!(1));
+    let content = Content::new("One", "first\nsecond").text().data(data);
+    let n1 = admin.notify(&a, content.clone(), Some(&format!("k-{a}"))).await.unwrap();
+    let again = admin.notify(&a, content, Some(&format!("k-{a}"))).await.unwrap();
+    assert_eq!(again.id, n1.id);
+    assert_eq!(n1.body_text, "first\nsecond");
+
+    let sent = admin
+        .broadcast(
+            Target::Channels(vec![a.clone(), b.clone()]),
+            Content::new("Two", "<b>bold</b><script>x()</script>").kind(NotificationType::Warning),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.sent, 2);
+
+    let r = sync.sync().await.unwrap();
+    assert_eq!(r.added.len(), 3);
+    assert_eq!(r.poll_after, 5);
+    assert!(r.notifications.iter().all(|n| !n.body.contains("script")));
+
+    admin
+        .update_notification(&a, &n1.id, Patch { title: Some("One!".into()), remove_data: true, ..Default::default() })
+        .await
+        .unwrap();
+    let r = sync.sync().await.unwrap();
+    assert_eq!(r.updated.len(), 1);
+    assert_eq!(r.updated[0].title, "One!");
+    assert!(r.updated[0].data.is_none());
+
+    admin.delete_notification(&a, &n1.id).await.unwrap();
+    assert_eq!(sync.sync().await.unwrap().removed, vec![n1.id.clone()]);
+
+    assert_eq!(admin.clear_channel(&b).await.unwrap(), 1);
+    let r = sync.sync().await.unwrap();
+    assert_eq!(r.removed.len(), 1);
+    assert_eq!(r.notifications.len(), 1);
+
+    let saved: FeedSyncState = serde_json::from_str(&serde_json::to_string(&sync.state()).unwrap()).unwrap();
+    let mut resumed = reader.sync_with_state(&[&b, &a], saved);
+    assert_eq!(resumed.notifications().len(), 1);
+    assert!(!resumed.sync().await.unwrap().changed());
+
+    let page = reader.get_notifications(&a, None, 10, "desc", None).await.unwrap();
+    assert_eq!(page.notifications.len(), 1);
+    assert_eq!(reader.all_notifications(&a, None).await.unwrap().len(), 1);
+    assert_eq!(reader.get_notification(&a, &page.notifications[0].id).await.unwrap().id, page.notifications[0].id);
+
+    assert_eq!(admin.channel_stats(&a).await.unwrap().total, 1);
+    assert!(admin.list_channels().await.unwrap().iter().any(|c| c.name == a));
+    assert_eq!(admin.delete_channel(&a).await.unwrap(), 1);
+    assert!(sync.sync().await.unwrap().notifications.is_empty());
+
+    let err = admin.notify("BAD NAME", Content::new("t", "b"), None).await.unwrap_err();
+    assert_eq!((err.code.as_str(), err.status), ("INVALID_CHANNEL", 400));
+    let err = admin.notify("ok", Content::new("", "b"), None).await.unwrap_err();
+    assert_eq!(err.details[0].path, "title");
+    let err =
+        NotificationClient::builder(&base).api_key("wrong-wrong-wrong").build().list_channels().await.unwrap_err();
+    assert_eq!(err.status, 401);
+
+    // watch(): stop after the first callback.
+    let ch = uniq();
+    admin.notify(&ch, Content::new("Watched", "x").text(), None).await.unwrap();
+    let mut watcher = reader.sync(&[&ch]);
+    let mut seen = None;
+    tokio::select! {
+        _ = watcher.watch(|r| seen = Some(r.notifications[0].title.clone()), |e| panic!("{e}")) => {}
+        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+    }
+    assert_eq!(seen.as_deref(), Some("Watched"));
+}

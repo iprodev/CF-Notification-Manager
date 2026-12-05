@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cf-notification-client"
+version = "2.0.0"
+description = "Client for the Notification Manager API on Cloudflare Workers: incremental sync and publishing, standard library only."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+classifiers = ["Programming Language :: Python :: 3", "License :: OSI Approved :: MIT License"]
+
+[project.urls]
+Source = "https://github.com/iprodev/CF-Notification-Manager"
+
+[tool.setuptools]
+py-modules = ["notification_client"]

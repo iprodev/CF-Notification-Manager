@@ -1,0 +1,125 @@
+package io.github.iprodev.cfnotifications
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Keeps a local, consistent copy of channels using `/feed`.
+ *
+ * Persist [state] (it is `@Serializable`; encode it with [NotificationClient.json])
+ * and pass it back to resume without downloading everything again.
+ */
+public class FeedSync internal constructor(
+    private val client: NotificationClient,
+    channels: List<String>,
+    state: FeedSyncState?,
+    private val limit: Int,
+) {
+    public val channels: List<String> = channels.distinct().sorted()
+
+    private val mutex = Mutex()
+    private val items = LinkedHashMap<String, Notification>()
+    private var cursor: String? = null
+
+    /** Seconds the server asked to wait before the next sync. */
+    public var pollAfter: Int = 60
+        private set
+
+    /** Requested channels that did not exist at the last sync. */
+    public var missing: List<String> = emptyList()
+        private set
+
+    init {
+        require(this.channels.isNotEmpty()) { "channels must not be empty" }
+        if (state != null && state.channels.distinct().sorted() == this.channels) {
+            cursor = state.cursor
+            state.items.forEach { items[it.id] = it }
+        }
+    }
+
+    /** Active notifications, newest first. */
+    public val notifications: List<Notification>
+        get() = synchronized(items) { active() }
+
+    /** Snapshot for persistence. */
+    public val state: FeedSyncState
+        get() = synchronized(items) { FeedSyncState(channels = channels, cursor = cursor, items = items.values.toList()) }
+
+    /** Fetches all pending changes (following `hasMore`) and applies them. */
+    public suspend fun sync(): SyncResult = mutex.withLock {
+        val before = synchronized(items) { HashMap(items) }
+        var page: FeedResult
+        var rounds = 0
+        do {
+            page = client.feed(channels, cursor, limit)
+            synchronized(items) { apply(page) }
+            rounds++
+        } while (page.hasMore && rounds < 50)
+
+        synchronized(items) {
+            val now = System.currentTimeMillis()
+            items.values.removeAll { it.expiresAt <= now }
+            pollAfter = page.pollAfter
+            missing = page.missing
+
+            val added = items.values.filter { it.id !in before }
+            val updated = items.values.filter { old -> before[old.id]?.let { it.updatedAt != old.updatedAt } == true }
+            val removed = before.keys.filter { it !in items }
+            SyncResult(active(), added, updated, removed, pollAfter, missing)
+        }
+    }
+
+    private fun apply(page: FeedResult) {
+        if (page.reset || cursor == null) items.clear()
+        page.cleared.forEach { c -> items.values.removeAll { it.channel == c.channel } }
+        page.deleted.forEach { items.remove(it.id) }
+        page.items.forEach { items[it.id] = it }
+        cursor = page.cursor
+    }
+
+    private fun active(): List<Notification> {
+        val now = System.currentTimeMillis()
+        return items.values.filter { it.expiresAt > now }.sortedByDescending { it.createdAt }
+    }
+
+    /**
+     * Syncs now and then every `pollAfter` seconds, emitting after the first sync
+     * and whenever something changed. Errors go to [onError] and are followed by a
+     * backoff (honouring `Retry-After`). Collect it inside `repeatOnLifecycle` on
+     * Android so polling stops while the app is in the background.
+     */
+    public fun watch(minIntervalSeconds: Int = 0, onError: (Throwable) -> Unit = {}): Flow<SyncResult> = flow {
+        var first = true
+        var failures = 0
+        var lastRetryAfter: Int? = null
+        while (currentCoroutineContext().isActive) {
+            val result = try {
+                sync()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures++
+                lastRetryAfter = (e as? NotificationApiException)?.retryAfter
+                onError(e)
+                null
+            }
+            val waitSeconds = if (result != null) {
+                failures = 0
+                if (first || result.changed) emit(result) // outside try: downstream errors are not swallowed
+                first = false
+                result.pollAfter
+            } else {
+                lastRetryAfter ?: min(60 * (1 shl min(failures - 1, 4)), 900)
+            }
+            delay(max(waitSeconds, minIntervalSeconds) * 1000L)
+        }
+    }
+}

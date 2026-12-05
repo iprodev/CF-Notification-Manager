@@ -1,0 +1,145 @@
+"""End-to-end tests against a running Worker (NM_BASE_URL, NM_API_KEY); see sdk/e2e/run.sh."""
+
+import http.server
+import json
+import os
+import sys
+import threading
+import time
+import unittest
+import uuid
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from notification_client import FeedSync, NotificationAPIError, NotificationClient  # noqa: E402
+
+BASE = os.environ.get("NM_BASE_URL")
+KEY = os.environ.get("NM_API_KEY")
+
+
+def uniq(prefix: str = "py") -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:10]}"
+
+
+class _Slow(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        time.sleep(1.5)
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+class OfflineTests(unittest.TestCase):
+    def test_timeout_is_wrapped(self):
+        server = http.server.HTTPServer(("127.0.0.1", 0), _Slow)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            client = NotificationClient(f"http://127.0.0.1:{server.server_port}", timeout=0.3)
+            with self.assertRaises(NotificationAPIError) as ctx:
+                client.health()
+            self.assertEqual(ctx.exception.code, "TIMEOUT")
+        finally:
+            server.shutdown()
+
+    def test_network_error_is_wrapped(self):
+        with self.assertRaises(NotificationAPIError) as ctx:
+            NotificationClient("http://127.0.0.1:9", timeout=2).health()
+        self.assertEqual(ctx.exception.code, "NETWORK_ERROR")
+
+    def test_writes_need_api_key(self):
+        with self.assertRaises(NotificationAPIError) as ctx:
+            NotificationClient("http://127.0.0.1:9").notify("x", "t", "b")
+        self.assertEqual(ctx.exception.code, "UNAUTHORIZED")
+
+    def test_broadcast_needs_target(self):
+        with self.assertRaises(ValueError):
+            NotificationClient("http://x", api_key="k").broadcast("t", "b")
+
+
+@unittest.skipUnless(BASE, "NM_BASE_URL not set")
+class EndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.admin = NotificationClient(BASE, api_key=KEY)
+        self.reader = NotificationClient(BASE)
+
+    def test_publish_sync_edit_delete_resume(self):
+        a, b = uniq(), uniq()
+        sync = self.reader.sync([a, b])
+        r = sync.sync()
+        self.assertEqual(r.notifications, [])
+        self.assertEqual(sorted(r.missing), sorted([a, b]))
+
+        n1 = self.admin.notify(a, "One", "first\nsecond", format="text", data={"n": 1}, idempotency_key=f"k-{a}")
+        again = self.admin.notify(a, "One", "first\nsecond", format="text", data={"n": 1}, idempotency_key=f"k-{a}")
+        self.assertEqual(again.id, n1.id)
+        self.assertEqual(n1.body_text, "first\nsecond")
+
+        sent = self.admin.broadcast("Two", "<b>bold</b><script>x()</script>", channels=[a, b], type="warning")
+        self.assertEqual(sent["sent"], 2)
+
+        r = sync.sync()
+        self.assertEqual(len(r.added), 3)
+        self.assertTrue(all("script" not in n.body for n in r.notifications))
+        self.assertEqual(r.poll_after, 5)
+
+        self.admin.update_notification(a, n1.id, title="One!", data=None)
+        r = sync.sync()
+        self.assertEqual([n.title for n in r.updated], ["One!"])
+        self.assertEqual(r.updated[0].data, {})
+
+        self.admin.delete_notification(a, n1.id)
+        r = sync.sync()
+        self.assertEqual(r.removed, [n1.id])
+
+        self.assertEqual(self.admin.clear_channel(b), 1)
+        r = sync.sync()
+        self.assertEqual(len(r.removed), 1)
+        self.assertEqual(len(r.notifications), 1)
+
+        state = json.loads(json.dumps(sync.export_state()))
+        resumed = FeedSync(self.reader, [b, a], state=state)
+        self.assertEqual(len(resumed.notifications), 1)
+        r = resumed.sync()
+        self.assertFalse(r.changed)
+
+        page = self.reader.get_notifications(a, limit=10)
+        self.assertEqual(len(page.notifications), 1)
+        self.assertEqual(len(list(self.reader.iterate_notifications(a))), 1)
+        self.assertEqual(len(self.reader.get_notifications_from_channels([a, b])), 1)
+        self.assertEqual(self.reader.get_notification(a, page.notifications[0].id).id, page.notifications[0].id)
+
+        self.assertEqual(self.admin.channel_stats(a)["total"], 1)
+        self.assertTrue(any(c["name"] == a for c in self.admin.list_channels()))
+        self.assertEqual(self.admin.delete_channel(a), 1)
+        self.assertEqual(sync.sync().notifications, [])
+
+    def test_errors(self):
+        with self.assertRaises(NotificationAPIError) as ctx:
+            self.admin.notify("BAD NAME", "t", "b")
+        self.assertEqual(ctx.exception.code, "INVALID_CHANNEL")
+        self.assertEqual(ctx.exception.status, 400)
+        with self.assertRaises(NotificationAPIError) as ctx:
+            self.admin.notify("ok", "", "b")
+        self.assertEqual(ctx.exception.details[0]["path"], "title")
+        with self.assertRaises(NotificationAPIError) as ctx:
+            NotificationClient(BASE, api_key="wrong-wrong-wrong").list_channels()
+        self.assertEqual(ctx.exception.status, 401)
+
+    def test_run_forever_stops(self):
+        ch = uniq()
+        self.admin.notify(ch, "Watched", "x", format="text")
+        stop = threading.Event()
+        seen = []
+
+        def on_change(result):
+            seen.append(result)
+            stop.set()
+
+        self.reader.sync([ch]).run_forever(on_change, stop=stop)
+        self.assertEqual(seen[0].notifications[0].title, "Watched")
+
+
+if __name__ == "__main__":
+    unittest.main()

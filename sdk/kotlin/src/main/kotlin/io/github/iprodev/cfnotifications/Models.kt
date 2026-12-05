@@ -1,0 +1,162 @@
+package io.github.iprodev.cfnotifications
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+
+/** Notification severity. */
+@Serializable
+public enum class NotificationType {
+    @SerialName("info") INFO,
+    @SerialName("success") SUCCESS,
+    @SerialName("warning") WARNING,
+    @SerialName("error") ERROR;
+
+    /** Value used by the API. */
+    public val apiName: String get() = name.lowercase()
+}
+
+/** A notification as returned by the API. Times are Unix milliseconds. */
+@Serializable
+public data class Notification(
+    val id: String,
+    val channel: String,
+    val title: String,
+    /** Sanitized HTML. Use [bodyText] where HTML cannot be rendered. */
+    val body: String,
+    /** Plain-text version of [body]. */
+    val bodyText: String = "",
+    val type: NotificationType = NotificationType.INFO,
+    val url: String? = null,
+    val data: JsonObject? = null,
+    val createdAt: Long,
+    val updatedAt: Long = createdAt,
+    val expiresAt: Long,
+) {
+    public val isExpired: Boolean get() = expiresAt <= System.currentTimeMillis()
+}
+
+/** Input for [NotificationClient.notify]. */
+@Serializable
+public data class NotifyInput(
+    val channel: String,
+    val title: String,
+    val body: String,
+    /** "html" (default) or "text". */
+    val format: String? = null,
+    val type: NotificationType? = null,
+    val url: String? = null,
+    val data: JsonObject? = null,
+    /** Lifetime in seconds, at least 60. */
+    val ttl: Int? = null,
+)
+
+/** Input for [NotificationClient.broadcast]: set [channels] or [all]. */
+@Serializable
+public data class BroadcastInput(
+    val title: String,
+    val body: String,
+    val channels: List<String>? = null,
+    val all: Boolean? = null,
+    val format: String? = null,
+    val type: NotificationType? = null,
+    val url: String? = null,
+    val data: JsonObject? = null,
+    val ttl: Int? = null,
+)
+
+/** Fields to change in [NotificationClient.updateNotification]; null means unchanged. */
+public data class NotificationPatch(
+    val title: String? = null,
+    val body: String? = null,
+    val format: String? = null,
+    val type: NotificationType? = null,
+    val url: String? = null,
+    val data: JsonObject? = null,
+    /** Sends `"url": null`. */
+    val removeUrl: Boolean = false,
+    /** Sends `"data": null`. */
+    val removeData: Boolean = false,
+)
+
+@Serializable
+public data class Removal(val channel: String, val id: String, val reason: String)
+
+@Serializable
+public data class Clear(val channel: String, val reason: String)
+
+/** Response of `/feed`. */
+public data class FeedResult(
+    val items: List<Notification>,
+    val deleted: List<Removal>,
+    val cleared: List<Clear>,
+    val cursor: String,
+    val hasMore: Boolean,
+    val reset: Boolean,
+    val missing: List<String>,
+    /** Seconds to wait before the next call. */
+    val pollAfter: Int,
+)
+
+/** One page of `GET /notifications/:channel`. */
+public data class NotificationPage(
+    val notifications: List<Notification>,
+    val hasMore: Boolean,
+    val cursor: String?,
+)
+
+@Serializable
+public data class ChannelStats(val total: Int = 0, val byType: Map<NotificationType, Int> = emptyMap())
+
+@Serializable
+public data class Channel(
+    val name: String,
+    val createdAt: Long,
+    val totalSent: Int = 0,
+    val lastActivityAt: Long? = null,
+    val stats: ChannelStats = ChannelStats(),
+)
+
+@Serializable
+public data class BroadcastResult(
+    val sent: Int,
+    val channels: List<String>,
+    val notifications: List<SentNotification> = emptyList(),
+) {
+    @Serializable
+    public data class SentNotification(val channel: String, val id: String)
+}
+
+/** JSON-serializable state of a [FeedSync], for persistence. */
+@Serializable
+public data class FeedSyncState(
+    val version: Int = 1,
+    val channels: List<String>,
+    val cursor: String? = null,
+    val items: List<Notification> = emptyList(),
+)
+
+/** What changed in one [FeedSync.sync]. */
+public data class SyncResult(
+    /** Active notifications, newest first. */
+    val notifications: List<Notification>,
+    val added: List<Notification>,
+    val updated: List<Notification>,
+    /** Removed notification ids. */
+    val removed: List<String>,
+    val pollAfter: Int,
+    val missing: List<String>,
+) {
+    public val changed: Boolean get() = added.isNotEmpty() || updated.isNotEmpty() || removed.isNotEmpty()
+}
+
+/** Thrown for API errors and for `TIMEOUT`, `NETWORK_ERROR` and `PARSE_ERROR`. */
+public class NotificationApiException(
+    public val code: String,
+    message: String,
+    public val status: Int = 0,
+    public val details: List<Pair<String, String>> = emptyList(),
+    /** Seconds to wait before retrying, when the server sent `Retry-After`. */
+    public val retryAfter: Int? = null,
+    cause: Throwable? = null,
+) : Exception("[$code] $message", cause)

@@ -1,0 +1,125 @@
+package io.github.iprodev.cfnotifications
+
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/** End-to-end tests need NM_BASE_URL and NM_API_KEY (see sdk/e2e/run.sh); the rest always run. */
+class NotificationClientTest {
+    private val base = System.getenv("NM_BASE_URL").orEmpty()
+    private val key = System.getenv("NM_API_KEY").orEmpty()
+    private fun uniq() = "kt-" + UUID.randomUUID().toString().take(10)
+
+    @Test
+    fun timeoutBecomesTimeoutError() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("{}").setHeadersDelay(2, TimeUnit.SECONDS))
+            val client = NotificationClient(server.url("/").toString(), timeoutMillis = 200)
+            val e = assertFailsWith<NotificationApiException> { client.health() }
+            assertEquals("TIMEOUT", e.code)
+        }
+    }
+
+    @Test
+    fun patchSendsNulls() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"success":true,"data":{"id":"1","channel":"c","title":"T","body":"b","createdAt":1,"expiresAt":2}}"""))
+            NotificationClient(server.url("/").toString(), apiKey = "k")
+                .updateNotification("c", "1", NotificationPatch(title = "T", removeUrl = true, removeData = true))
+            val req = server.takeRequest()
+            assertEquals("PATCH", req.method)
+            assertEquals("/notifications/c/1", req.path)
+            val body = Json.parseToJsonElement(req.body.readUtf8()).jsonObject
+            assertEquals(setOf("title", "url", "data"), body.keys)
+            assertEquals("null", body["url"].toString())
+        }
+    }
+
+    @Test
+    fun writesNeedApiKey() = runBlocking {
+        val e = assertFailsWith<NotificationApiException> {
+            NotificationClient("http://127.0.0.1:9").notify(NotifyInput("a", "t", "b"))
+        }
+        assertEquals("UNAUTHORIZED", e.code)
+    }
+
+    @Test
+    fun endToEnd() = runBlocking {
+        if (base.isEmpty()) return@runBlocking println("skipped: NM_BASE_URL not set")
+        val admin = NotificationClient(base, apiKey = key)
+        val reader = NotificationClient(base)
+        val a = uniq()
+        val b = uniq()
+
+        val sync = reader.sync(listOf(a, b))
+        var r = sync.sync()
+        assertTrue(r.notifications.isEmpty())
+        assertEquals(setOf(a, b), r.missing.toSet())
+
+        val input = NotifyInput(a, "One", "first\nsecond", format = "text", data = buildJsonObject { put("n", JsonPrimitive(1)) })
+        val n1 = admin.notify(input, idempotencyKey = "k-$a")
+        assertEquals(n1.id, admin.notify(input, idempotencyKey = "k-$a").id)
+        assertEquals("first\nsecond", n1.bodyText)
+
+        val sent = admin.broadcast(BroadcastInput("Two", "<b>bold</b><script>x()</script>", channels = listOf(a, b), type = NotificationType.WARNING))
+        assertEquals(2, sent.sent)
+
+        r = sync.sync()
+        assertEquals(3, r.added.size)
+        assertEquals(5, r.pollAfter)
+        assertFalse(r.notifications.any { "script" in it.body })
+
+        admin.updateNotification(a, n1.id, NotificationPatch(title = "One!", removeData = true))
+        r = sync.sync()
+        assertEquals(listOf("One!"), r.updated.map { it.title })
+        assertEquals(null, r.updated.single().data)
+
+        admin.deleteNotification(a, n1.id)
+        assertEquals(listOf(n1.id), sync.sync().removed)
+
+        assertEquals(1, admin.clearChannel(b))
+        r = sync.sync()
+        assertEquals(1, r.removed.size)
+        assertEquals(1, r.notifications.size)
+
+        val saved = NotificationClient.json.encodeToString(FeedSyncState.serializer(), sync.state)
+        val resumed = reader.sync(listOf(b, a), NotificationClient.json.decodeFromString(FeedSyncState.serializer(), saved))
+        assertEquals(1, resumed.notifications.size)
+        assertFalse(resumed.sync().changed)
+
+        val page = reader.getNotifications(a, limit = 10)
+        assertEquals(1, page.notifications.size)
+        assertEquals(1, reader.iterateNotifications(a).toList().size)
+        assertEquals(page.notifications.single().id, reader.getNotification(a, page.notifications.single().id).id)
+
+        assertEquals(1, admin.channelStats(a).total)
+        assertTrue(admin.listChannels().any { it.name == a })
+        assertEquals(1, admin.deleteChannel(a))
+        assertTrue(sync.sync().notifications.isEmpty())
+
+        val bad = assertFailsWith<NotificationApiException> { admin.notify(NotifyInput("BAD NAME", "t", "b")) }
+        assertEquals("INVALID_CHANNEL", bad.code)
+        assertEquals(400, bad.status)
+        val empty = assertFailsWith<NotificationApiException> { admin.notify(NotifyInput("ok", "", "b")) }
+        assertEquals("title", empty.details.first().first)
+        val wrong = assertFailsWith<NotificationApiException> { NotificationClient(base, apiKey = "wrong-wrong-wrong").listChannels() }
+        assertEquals(401, wrong.status)
+
+        val ch = uniq()
+        admin.notify(NotifyInput(ch, "Watched", "x", format = "text"))
+        assertEquals("Watched", reader.sync(listOf(ch)).watch().first().notifications.single().title)
+    }
+}
