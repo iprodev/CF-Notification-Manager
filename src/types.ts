@@ -30,6 +30,7 @@ export interface ChannelStats {
 
 export interface Channel {
   name: string;
+  visibility: 'public' | 'private';
   createdAt: number;
   totalSent: number;
   lastActivityAt: number | null;
@@ -89,7 +90,7 @@ export interface ListResult {
 }
 
 export type RemovalReason = 'deleted' | 'expired' | 'evicted';
-export type ClearReason = 'cleared' | 'channel_deleted';
+export type ClearReason = 'cleared' | 'channel_deleted' | 'access_revoked';
 
 export interface FeedResult {
   items: Notification[];
@@ -105,3 +106,52 @@ export type LoginResult =
   | { status: 'ok'; expiresAt: number }
   | { status: 'invalid'; attemptsLeft: number }
   | { status: 'locked'; retryAfterSeconds: number };
+
+// ─── Access control ───────────────────────────────────────────────────────────
+
+export const SCOPES = ['read', 'publish', 'manage'] as const;
+/** read: private channels · publish: send/edit/delete notifications · manage: channels (includes read). */
+export type Scope = (typeof SCOPES)[number];
+export type Visibility = 'public' | 'private';
+
+export type Principal =
+  | { kind: 'admin'; via: 'api_key' | 'session'; expiresAt: number | null; tokenHash?: string }
+  | {
+      kind: 'key';
+      keyId: string;
+      name: string;
+      scopes: Scope[];
+      /** Channel names or prefixes ending in "*"; ["*"] means every channel. */
+      channels: string[];
+      expiresAt: number | null;
+      tokenHash: string;
+    };
+
+/** How a read request identified itself: the master API key, a token hash, or nothing. */
+export type ReaderCred = { master: true } | { tokenHash: string } | null;
+
+export type ReadResult<T> = { ok: true; value: T } | { ok: false; code: 'UNAUTHORIZED' };
+
+export interface ApiKeyInfo {
+  id: string;
+  name: string;
+  /** Last characters of the token, to recognise it. */
+  hint: string;
+  scopes: Scope[];
+  channels: string[];
+  createdAt: number;
+  expiresAt: number | null;
+  lastUsedAt: number | null;
+  revokedAt: number | null;
+}
+
+export function channelMatches(channel: string, patterns: string[]): boolean {
+  return patterns.some((p) => p === '*' || p === channel || (p.endsWith('*') && channel.startsWith(p.slice(0, -1))));
+}
+
+export function principalCanRead(p: Principal | null, channel: string, visibility: Visibility): boolean {
+  if (visibility === 'public') return true;
+  if (!p) return false;
+  if (p.kind === 'admin') return true;
+  return (p.scopes.includes('read') || p.scopes.includes('manage')) && channelMatches(channel, p.channels);
+}

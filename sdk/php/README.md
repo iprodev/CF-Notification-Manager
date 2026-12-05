@@ -30,3 +30,21 @@ $admin->updateNotification('my-shop', $id, ['title' => 'Order shipped', 'url' =>
 ```
 
 Errors throw `CfNotifications\ApiException` (a `RuntimeException`), which has `errorCode`, `httpStatus`, `details` and `retryAfter`.
+
+## Private channels and keys
+
+Public channels need no key. For private channels pass a key with only the `read` scope; it is sent with every request:
+
+```php
+$reader = new NotificationClient($url, ['apiKey' => 'nmk_…']); // read-only key
+
+// With the master key (server side):
+$created = $admin->createKey('Billing bot', ['publish'], ['billing-*'], 365); // ['key' => [...], 'token' => 'nmk_…']
+$admin->createChannel('team-alerts', 'private');
+$admin->setChannelVisibility('team-alerts', 'public');
+$admin->listKeys();
+$admin->revokeKey($created['key']['id']);
+$reader->session(); // ['via' => 'key', 'scopes' => ['read'], ...]
+```
+
+Outside the key's scopes or channels you get an `ApiException` with `errorCode` `FORBIDDEN` (403).

@@ -119,9 +119,25 @@ class NotificationPage {
 }
 
 /// A channel with its counts.
+/// Who can read a channel: anyone who knows the name, or only keys with read access.
+enum ChannelVisibility { public, private }
+
+/// A permission of an API key.
+enum KeyScope {
+  /// Read private channels.
+  read,
+
+  /// Send, edit and delete notifications.
+  publish,
+
+  /// List, create, clear and delete channels; change visibility.
+  manage,
+}
+
 class ChannelInfo {
   const ChannelInfo({
     required this.name,
+    this.visibility = ChannelVisibility.public,
     required this.createdAt,
     required this.totalSent,
     required this.total,
@@ -130,6 +146,7 @@ class ChannelInfo {
   });
 
   final String name;
+  final ChannelVisibility visibility;
   final int createdAt;
   final int totalSent;
   final int? lastActivityAt;
@@ -143,6 +160,7 @@ class ChannelInfo {
     final byType = (stats['byType'] as Map?)?.cast<String, dynamic>() ?? const {};
     return ChannelInfo(
       name: json['name'] as String,
+      visibility: json['visibility'] == 'private' ? ChannelVisibility.private : ChannelVisibility.public,
       createdAt: (json['createdAt'] as num).toInt(),
       totalSent: (json['totalSent'] as num?)?.toInt() ?? 0,
       lastActivityAt: (json['lastActivityAt'] as num?)?.toInt(),
@@ -184,4 +202,56 @@ class SyncResult {
   final List<String> missing;
 
   bool get changed => added.isNotEmpty || updated.isNotEmpty || removed.isNotEmpty;
+}
+
+/// A scoped API key. The token itself is only returned by `createKey`.
+class ApiKeyInfo {
+  const ApiKeyInfo({
+    required this.id,
+    required this.name,
+    required this.hint,
+    required this.scopes,
+    required this.channels,
+    required this.createdAt,
+    this.expiresAt,
+    this.lastUsedAt,
+    this.revokedAt,
+  });
+
+  final String id;
+  final String name;
+
+  /// Last 4 characters of the token.
+  final String hint;
+  final List<KeyScope> scopes;
+
+  /// Channel names, prefixes ending in `*`, or `*`.
+  final List<String> channels;
+  final int createdAt;
+  final int? expiresAt;
+  final int? lastUsedAt;
+  final int? revokedAt;
+
+  bool get isRevoked => revokedAt != null;
+
+  factory ApiKeyInfo.fromJson(Map<String, dynamic> json) => ApiKeyInfo(
+        id: json['id'] as String,
+        name: json['name'] as String,
+        hint: json['hint'] as String? ?? '',
+        scopes: ((json['scopes'] as List?) ?? const [])
+            .map((s) => KeyScope.values.firstWhere((v) => v.name == s, orElse: () => KeyScope.read))
+            .toList(),
+        channels: ((json['channels'] as List?) ?? const []).cast<String>(),
+        createdAt: (json['createdAt'] as num).toInt(),
+        expiresAt: (json['expiresAt'] as num?)?.toInt(),
+        lastUsedAt: (json['lastUsedAt'] as num?)?.toInt(),
+        revokedAt: (json['revokedAt'] as num?)?.toInt(),
+      );
+}
+
+/// Result of `createKey`: store [token] safely, it is not shown again.
+class CreatedKey {
+  const CreatedKey(this.key, this.token);
+  final ApiKeyInfo key;
+  final String token;
 }

@@ -1,6 +1,8 @@
 //! Client for the Notification Manager API (Cloudflare Workers).
 //!
-//! Reading is public; writing needs an API key.
+//! Public channels can be read without a key. Private channels need a key with the
+//! `read` scope; writing needs `publish` or `manage` (or the master API key). Give
+//! apps only read-only keys ([`NotificationClient::create_key`]).
 //!
 //! ```no_run
 //! use cf_notifications::NotificationClient;
@@ -85,7 +87,7 @@ pub struct Removal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Clear {
     pub channel: String,
-    /// `cleared` or `channel_deleted`.
+    /// `cleared`, `channel_deleted` or `access_revoked`.
     pub reason: String,
 }
 
@@ -121,11 +123,99 @@ pub struct ChannelStats {
     pub by_type: std::collections::HashMap<NotificationType, u64>,
 }
 
+/// Who can read a channel: anyone who knows the name, or only keys with read access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    #[default]
+    Public,
+    Private,
+}
+
+impl Visibility {
+    fn as_str(self) -> &'static str {
+        match self {
+            Visibility::Public => "public",
+            Visibility::Private => "private",
+        }
+    }
+}
+
+/// A permission of an API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    /// Read private channels.
+    Read,
+    /// Send, edit and delete notifications.
+    Publish,
+    /// List, create, clear and delete channels; change visibility.
+    Manage,
+}
+
+/// A scoped API key. The token itself is only returned by `create_key`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiKey {
+    pub id: String,
+    pub name: String,
+    /// Last 4 characters of the token.
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default)]
+    pub scopes: Vec<Scope>,
+    /// Channel names, prefixes ending in `*`, or `*`.
+    #[serde(default)]
+    pub channels: Vec<String>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+/// Result of `create_key`: store `token` safely, it is not shown again.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreatedKey {
+    pub key: ApiKey,
+    pub token: String,
+}
+
+/// A new scoped key. `channels` holds exact names, prefixes ending in `*` (e.g.
+/// `user-*`), or `*` for every channel.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewKey {
+    pub name: String,
+    pub scopes: Vec<Scope>,
+    pub channels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in_days: Option<u32>,
+}
+
+/// The credentials in use, from `session`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    /// `api_key`, `session` or `key`.
+    pub via: String,
+    #[serde(default)]
+    pub admin: bool,
+    pub key_id: Option<String>,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<Scope>,
+    #[serde(default)]
+    pub channels: Vec<String>,
+    pub expires_at: Option<i64>,
+}
+
 /// A channel with its counts.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
     pub name: String,
+    #[serde(default)]
+    pub visibility: Visibility,
     pub created_at: i64,
     #[serde(default)]
     pub total_sent: u64,
@@ -458,9 +548,24 @@ impl NotificationClient {
         parse(&res["data"])
     }
 
+    /// Idempotent: an existing channel is returned unchanged. The server default visibility is used.
     pub async fn create_channel(&self, name: &str) -> Result<Channel, Error> {
         let res =
             self.request(reqwest::Method::POST, &["channels"], &[], Some(json!({ "name": name })), true, None).await?;
+        parse(&res["data"])
+    }
+
+    /// Like [`create_channel`](Self::create_channel) with an explicit visibility.
+    pub async fn create_channel_with(&self, name: &str, visibility: Visibility) -> Result<Channel, Error> {
+        let body = json!({ "name": name, "visibility": visibility.as_str() });
+        let res = self.request(reqwest::Method::POST, &["channels"], &[], Some(body), true, None).await?;
+        parse(&res["data"])
+    }
+
+    /// Makes a channel public or private. Readers that lose access drop its notifications.
+    pub async fn set_channel_visibility(&self, name: &str, visibility: Visibility) -> Result<Channel, Error> {
+        let body = json!({ "visibility": visibility.as_str() });
+        let res = self.request(reqwest::Method::PATCH, &["channels", name], &[], Some(body), true, None).await?;
         parse(&res["data"])
     }
 
@@ -472,6 +577,33 @@ impl NotificationClient {
 
     pub async fn channel_stats(&self, name: &str) -> Result<ChannelStats, Error> {
         let res = self.request(reqwest::Method::GET, &["channels", name, "stats"], &[], None, true, None).await?;
+        parse(&res["data"])
+    }
+
+    /// Describes the key in use: its scopes and channel patterns, or `admin`.
+    pub async fn session(&self) -> Result<SessionInfo, Error> {
+        let res = self.request(reqwest::Method::GET, &["auth", "session"], &[], None, true, None).await?;
+        parse(&res["data"])
+    }
+
+    // ─── API keys (master API key only) ───────────────────────────────────────
+
+    /// Creates a scoped key. The token is returned only here.
+    pub async fn create_key(&self, key: &NewKey) -> Result<CreatedKey, Error> {
+        let body = serde_json::to_value(key).map_err(|e| Error::new("INVALID_BODY", e.to_string()))?;
+        let res = self.request(reqwest::Method::POST, &["keys"], &[], Some(body), true, None).await?;
+        parse(&res["data"])
+    }
+
+    /// Every key, newest first, without tokens.
+    pub async fn list_keys(&self) -> Result<Vec<ApiKey>, Error> {
+        let res = self.request(reqwest::Method::GET, &["keys"], &[], None, true, None).await?;
+        parse(&res["data"])
+    }
+
+    /// Revokes a key at once.
+    pub async fn revoke_key(&self, id: &str) -> Result<ApiKey, Error> {
+        let res = self.request(reqwest::Method::DELETE, &["keys", id], &[], None, true, None).await?;
         parse(&res["data"])
     }
 
@@ -500,13 +632,12 @@ impl NotificationClient {
             .request(method, url)
             .header("Accept", "application/json")
             .header("User-Agent", format!("cf-notifications-rust/{VERSION}"));
-        if auth {
-            match self.api_key.as_deref().filter(|k| !k.is_empty()) {
-                Some(key) => req = req.bearer_auth(key),
-                None => {
-                    return Err(Error::new("UNAUTHORIZED", "this method needs an API key (ClientBuilder::api_key)"))
-                }
+        match self.api_key.as_deref().filter(|k| !k.is_empty()) {
+            Some(key) => req = req.bearer_auth(key),
+            None if auth => {
+                return Err(Error::new("UNAUTHORIZED", "this method needs an API key (ClientBuilder::api_key)"))
             }
+            None => {}
         }
         if let Some(key) = idempotency_key.filter(|k| !k.is_empty()) {
             req = req.header("Idempotency-Key", key);
@@ -550,7 +681,8 @@ pub struct ClientBuilder {
 }
 
 impl ClientBuilder {
-    /// Needed for write methods. Keep it on servers only.
+    /// The master API key or a scoped key (`nmk_…`). Sent with every request: reads
+    /// need it only for private channels, writes always. Ship only read-only keys in apps.
     pub fn api_key(mut self, key: impl Into<String>) -> Self {
         self.api_key = Some(key.into());
         self

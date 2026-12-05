@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { getConfig, uiLoginEnabled } from '../src/config';
-import { clearSessionCache } from '../src/lib/auth';
+import { clearPrincipalCache } from '../src/lib/auth';
 import { API_KEY, UI_PASS, UI_USER, call, uniq } from './helpers';
 
-beforeEach(() => clearSessionCache());
+beforeEach(() => clearPrincipalCache());
 
 function ip() {
   return `10.0.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`;
@@ -43,7 +43,7 @@ describe('panel login', () => {
 
     const logout = await call('POST', '/auth/logout', { token });
     expect(logout.json.data.loggedOut).toBe(true);
-    clearSessionCache();
+    clearPrincipalCache();
     expect((await call('GET', '/channels', { token })).status).toBe(401);
   });
 

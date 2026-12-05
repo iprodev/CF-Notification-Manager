@@ -20,11 +20,25 @@ describe('OpenAPI spec', () => {
     for (const d of documented) expect(served, d).toContain(d);
   });
 
-  it('marks exactly the authenticated routes as secured', () => {
-    const paths = spec.paths as Record<string, Record<string, { security?: unknown[] }>>;
+  it('documents the credentials each route needs', () => {
+    const paths = spec.paths as Record<
+      string,
+      Record<string, { security?: Record<string, unknown>[]; 'x-scope'?: string }>
+    >;
     for (const r of ROUTES) {
       const op = paths[toOpenApiPath(r.path)]![r.method.toLowerCase()]!;
-      expect(Boolean(op.security?.length), `${r.method} ${r.path}`).toBe(r.auth);
+      const label = `${r.method} ${r.path}`;
+      const security = op.security ?? [];
+      const anonymous = security.some((s) => Object.keys(s).length === 0);
+      if (r.auth === 'none') {
+        expect(security, label).toHaveLength(0);
+      } else if (r.auth === 'optional') {
+        expect(anonymous && security.length > 1, label).toBe(true);
+        expect(op['x-scope'], label).toBeUndefined();
+      } else {
+        expect(security.length > 0 && !anonymous, label).toBe(true);
+        expect(op['x-scope'], label).toBe(r.auth);
+      }
     }
   });
 });

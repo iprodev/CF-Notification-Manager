@@ -1,7 +1,9 @@
 // Package cfnotifications is the Go client for the Notification Manager API
 // (Cloudflare Workers). It has no dependencies outside the standard library.
 //
-// Reading is public; writing needs an API key.
+// Public channels can be read without a key. Private channels need a key with the
+// "read" scope; writing needs "publish" or "manage" (or the master API key). Apps
+// that only show notifications should get a read-only key (see CreateKey).
 //
 // Keep a local copy of several channels in sync with one request per poll:
 //
@@ -38,7 +40,7 @@ import (
 )
 
 // Version of this SDK.
-const Version = "2.0.0"
+const Version = "2.1.0"
 
 // maxResponseBytes caps how much of a response body is read.
 const maxResponseBytes = 4 << 20
@@ -85,9 +87,28 @@ type ChannelStats struct {
 	ByType map[NotificationType]int `json:"byType"`
 }
 
+// Visibility of a channel: public channels can be read by anyone who knows the name,
+// private ones only with a key that has read access to them.
+type Visibility string
+
+const (
+	Public  Visibility = "public"
+	Private Visibility = "private"
+)
+
+// Scope is a permission of an API key.
+type Scope string
+
+const (
+	ScopeRead    Scope = "read"    // read private channels
+	ScopePublish Scope = "publish" // send, edit and delete notifications
+	ScopeManage  Scope = "manage"  // list, create, clear and delete channels; change visibility
+)
+
 // Channel with its counts.
 type Channel struct {
 	Name           string       `json:"name"`
+	Visibility     Visibility   `json:"visibility"`
 	CreatedAt      int64        `json:"createdAt"`
 	TotalSent      int          `json:"totalSent"`
 	LastActivityAt *int64       `json:"lastActivityAt"`
@@ -131,7 +152,7 @@ type Removal struct {
 // Clear describes a channel that was emptied or deleted since the cursor.
 type Clear struct {
 	Channel string `json:"channel"`
-	Reason  string `json:"reason"` // cleared | channel_deleted
+	Reason  string `json:"reason"` // cleared | channel_deleted | access_revoked
 }
 
 // FeedResult is the response of Feed.
@@ -255,7 +276,8 @@ func WithTimeout(d time.Duration) Option {
 	}
 }
 
-// WithAPIKey sets the key used by write methods.
+// WithAPIKey sets the master API key or a scoped key (nmk_…). It is sent with every
+// request: reads need it only for private channels, writes always.
 func WithAPIKey(key string) Option { return func(c *Client) { c.apiKey = key } }
 
 // WithUserAgent sets the User-Agent header.
@@ -525,12 +547,30 @@ func (c *Client) ListChannels(ctx context.Context) ([]Channel, error) {
 	return out.Data, err
 }
 
-// CreateChannel creates a channel; it is not an error if it already exists.
-func (c *Client) CreateChannel(ctx context.Context, name string) (*Channel, error) {
+// CreateChannel creates a channel; it is not an error if it already exists (the existing
+// channel is returned unchanged). An empty visibility uses the server default.
+func (c *Client) CreateChannel(ctx context.Context, name string, visibility ...Visibility) (*Channel, error) {
+	body := map[string]string{"name": name}
+	if len(visibility) > 0 && visibility[0] != "" {
+		body["visibility"] = string(visibility[0])
+	}
 	var out struct {
 		Data Channel `json:"data"`
 	}
-	if err := c.do(ctx, http.MethodPost, "/channels", map[string]string{"name": name}, true, "", &out); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/channels", body, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// SetChannelVisibility makes a channel public or private. Readers that lose access drop
+// its notifications.
+func (c *Client) SetChannelVisibility(ctx context.Context, name string, visibility Visibility) (*Channel, error) {
+	var out struct {
+		Data Channel `json:"data"`
+	}
+	body := map[string]string{"visibility": string(visibility)}
+	if err := c.do(ctx, http.MethodPatch, "/channels/"+url.PathEscape(name), body, true, "", &out); err != nil {
 		return nil, err
 	}
 	return &out.Data, nil
@@ -553,6 +593,89 @@ func (c *Client) ChannelStats(ctx context.Context, name string) (*ChannelStats, 
 		Data ChannelStats `json:"data"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/channels/"+url.PathEscape(name)+"/stats", nil, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// ─── API keys (master API key only) ───────────────────────────────────────────
+
+// APIKey describes a scoped key. The token itself is only returned by CreateKey.
+type APIKey struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Hint       string   `json:"hint"` // last 4 characters of the token
+	Scopes     []Scope  `json:"scopes"`
+	Channels   []string `json:"channels"`
+	CreatedAt  int64    `json:"createdAt"`
+	ExpiresAt  *int64   `json:"expiresAt"`
+	LastUsedAt *int64   `json:"lastUsedAt"`
+	RevokedAt  *int64   `json:"revokedAt"`
+}
+
+// CreateKeyInput describes a new key. Channels holds exact names, prefixes ending in
+// "*" (e.g. "user-*"), or "*" for every channel.
+type CreateKeyInput struct {
+	Name          string   `json:"name"`
+	Scopes        []Scope  `json:"scopes"`
+	Channels      []string `json:"channels"`
+	ExpiresInDays int      `json:"expiresInDays,omitempty"`
+}
+
+// CreatedKey is the result of CreateKey. Token is shown only once.
+type CreatedKey struct {
+	Key   APIKey `json:"key"`
+	Token string `json:"token"`
+}
+
+// SessionInfo describes the credentials in use.
+type SessionInfo struct {
+	Via       string   `json:"via"` // api_key | session | key
+	Admin     bool     `json:"admin"`
+	KeyID     string   `json:"keyId,omitempty"`
+	Name      string   `json:"name,omitempty"`
+	Scopes    []Scope  `json:"scopes,omitempty"`
+	Channels  []string `json:"channels,omitempty"`
+	ExpiresAt *int64   `json:"expiresAt"`
+}
+
+// CreateKey creates a scoped key.
+func (c *Client) CreateKey(ctx context.Context, in CreateKeyInput) (*CreatedKey, error) {
+	var out struct {
+		Data CreatedKey `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/keys", in, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// ListKeys returns every key, newest first, without tokens.
+func (c *Client) ListKeys(ctx context.Context) ([]APIKey, error) {
+	var out struct {
+		Data []APIKey `json:"data"`
+	}
+	err := c.do(ctx, http.MethodGet, "/keys", nil, true, "", &out)
+	return out.Data, err
+}
+
+// RevokeKey revokes a key at once.
+func (c *Client) RevokeKey(ctx context.Context, id string) (*APIKey, error) {
+	var out struct {
+		Data APIKey `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodDelete, "/keys/"+url.PathEscape(id), nil, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// Session describes the key in use: its scopes and channel patterns, or Admin.
+func (c *Client) Session(ctx context.Context) (*SessionInfo, error) {
+	var out struct {
+		Data SessionInfo `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/auth/session", nil, true, "", &out); err != nil {
 		return nil, err
 	}
 	return &out.Data, nil
@@ -585,10 +708,10 @@ func (c *Client) do(ctx context.Context, method, path string, body interface{}, 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if auth {
-		if c.apiKey == "" {
-			return &APIError{Code: "UNAUTHORIZED", Message: "this method needs WithAPIKey"}
-		}
+	if auth && c.apiKey == "" {
+		return &APIError{Code: "UNAUTHORIZED", Message: "this method needs WithAPIKey"}
+	}
+	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
 	if idempotencyKey != "" {

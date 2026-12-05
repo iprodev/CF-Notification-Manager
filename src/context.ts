@@ -2,18 +2,13 @@ import type { Context } from 'hono';
 import type { Config } from './config';
 import type { NotificationHub } from './hub';
 
-export interface AuthInfo {
-  via: 'api_key' | 'session';
-  /** Session expiry (Unix ms); null for API keys. */
-  expiresAt: number | null;
-  tokenHash?: string;
-}
+import type { Principal } from './types';
 
 export type AppEnv = {
   Bindings: Env;
   Variables: {
     cfg: Config;
-    auth: AuthInfo;
+    principal: Principal;
   };
 };
 
@@ -36,8 +31,12 @@ export type HubClient = Pick<
   | 'deleteNotification'
   | 'feed'
   | 'login'
-  | 'validateSession'
   | 'revokeSession'
+  | 'resolveToken'
+  | 'createKey'
+  | 'listKeys'
+  | 'revokeKey'
+  | 'setVisibility'
   | 'fetch'
 >;
 

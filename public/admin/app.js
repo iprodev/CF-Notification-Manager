@@ -56,10 +56,18 @@ function notifApp() {
     showSend: false,
     showNewChannel: false,
     showEdit: false,
+    showKeys: false,
 
     sendForm: { channels: '', all: false, title: '', type: 'info', ttl: '', url: '', data: '' },
-    newChannelForm: { name: '' },
+    newChannelForm: { name: '', visibility: 'public' },
     editForm: { id: '', title: '', type: 'info', url: '', data: '' },
+
+    // API keys
+    keys: [],
+    keysLoading: false,
+    keySubmitting: false,
+    keyForm: { name: '', read: true, publish: false, manage: false, channels: '', expiresInDays: '' },
+    createdKey: null, // { name, token } shown once after creation
 
     toasts: [],
     deleteConfirm: {},
@@ -249,6 +257,8 @@ function notifApp() {
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       url.searchParams.set('channels', names);
       if (this._wsCursor) url.searchParams.set('since', this._wsCursor);
+      // Browsers cannot set headers on WebSockets; the session token lets the panel follow private channels.
+      url.searchParams.set('token', this.authToken);
 
       var self = this;
       var ws = new WebSocket(url.toString());
@@ -273,9 +283,15 @@ function notifApp() {
         // The first snapshot duplicates what the panel already loaded over HTTP.
         if (msg.type === 'changes' || (msg.type === 'sync' && catchingUp)) self.applyLive(msg.data, msg.meta);
       };
-      ws.onclose = function () {
+      ws.onclose = function (event) {
         if (self._ws !== ws) return;
         self.cleanupLive();
+        if (event.code === 4001) {
+          // The session expired or was revoked (logout elsewhere).
+          self.endSession();
+          self.toast('Session expired. Please sign in again.', 'error');
+          return;
+        }
         if (!self.authenticated || document.visibilityState === 'hidden') return;
         var delay = Math.min(1000 * Math.pow(2, self._wsRetry++), 60000) + Math.random() * 1000;
         self._wsTimer = setTimeout(function () { self.openLive(true); }, delay);
@@ -399,10 +415,10 @@ function notifApp() {
       var name = this.newChannelForm.name.trim();
       this.newChannelLoading = true;
       try {
-        await this.api('POST', '/channels', { name: name });
+        await this.api('POST', '/channels', { name: name, visibility: this.newChannelForm.visibility });
         this.toast('Channel "' + name + '" created');
         this.showNewChannel = false;
-        this.newChannelForm = { name: '' };
+        this.newChannelForm = { name: '', visibility: 'public' };
         await this.loadChannels();
         await this.selectChannel(name);
       } catch (e) {
@@ -410,6 +426,94 @@ function notifApp() {
       } finally {
         this.newChannelLoading = false;
       }
+    },
+
+    async toggleVisibility() {
+      var ch = this.currentChannel();
+      if (!ch) return;
+      var next = ch.visibility === 'private' ? 'public' : 'private';
+      try {
+        var json = await this.api('PATCH', '/channels/' + encodeURIComponent(ch.name), { visibility: next });
+        ch.visibility = json.data.visibility;
+        this.toast(next === 'private'
+          ? '"' + ch.name + '" is now private: only keys with read access can see it'
+          : '"' + ch.name + '" is now public: anyone who knows its name can read it');
+      } catch (e) {
+        this.fail(e, 'Failed to change visibility');
+      }
+    },
+
+    // ── API keys ──────────────────────────────────────────────────────────
+
+    emptyKeyForm() {
+      return { name: '', read: true, publish: false, manage: false, channels: '', expiresInDays: '' };
+    },
+
+    async openKeys() {
+      this.keyForm = this.emptyKeyForm();
+      this.createdKey = null;
+      this.showKeys = true;
+      await this.loadKeys();
+    },
+
+    async loadKeys() {
+      this.keysLoading = true;
+      try {
+        this.keys = (await this.api('GET', '/keys')).data;
+      } catch (e) {
+        this.fail(e, 'Failed to load keys');
+      } finally {
+        this.keysLoading = false;
+      }
+    },
+
+    async submitKey() {
+      if (this.keySubmitting) return;
+      var f = this.keyForm;
+      var scopes = ['read', 'publish', 'manage'].filter(function (s) { return f[s]; });
+      var channels = f.channels.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+      if (!f.name.trim()) return this.toast('Name is required', 'error');
+      if (scopes.length === 0) return this.toast('Pick at least one permission', 'error');
+      if (channels.length === 0) return this.toast('Enter channels, prefixes like "user-*", or "*"', 'error');
+      var payload = { name: f.name.trim(), scopes: scopes, channels: channels };
+      if (f.expiresInDays) payload.expiresInDays = Number(f.expiresInDays);
+
+      this.keySubmitting = true;
+      try {
+        var json = await this.api('POST', '/keys', payload);
+        this.createdKey = { name: json.data.key.name, token: json.data.token };
+        this.keyForm = this.emptyKeyForm();
+        await this.loadKeys();
+      } catch (e) {
+        this.fail(e, 'Failed to create key');
+      } finally {
+        this.keySubmitting = false;
+      }
+    },
+
+    async revokeKeyAction(id) {
+      try {
+        await this.api('DELETE', '/keys/' + encodeURIComponent(id));
+        this.toast('Key revoked');
+        await this.loadKeys();
+      } catch (e) {
+        this.fail(e, 'Failed to revoke key');
+      }
+    },
+
+    async copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        this.toast('Copied');
+      } catch (e) {
+        this.toast('Copy failed; select the text and copy it manually', 'error');
+      }
+    },
+
+    keyStatus(k) {
+      if (k.revokedAt) return 'revoked';
+      if (k.expiresAt && k.expiresAt <= Date.now()) return 'expired';
+      return 'active';
     },
 
     confirmAction(key, action) {

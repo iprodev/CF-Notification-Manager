@@ -2,47 +2,7 @@ import { exports } from 'cloudflare:workers';
 import { runInDurableObject } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
 import type { NotificationHub } from '../src/hub';
-import { call, hubStub, send, uniq } from './helpers';
-
-interface Live {
-  ws: WebSocket;
-  next(timeoutMs?: number): Promise<any>;
-  none(waitMs?: number): Promise<void>;
-}
-
-async function connect(query: string): Promise<Live> {
-  const res = await (exports as unknown as { default: Fetcher }).default.fetch(`https://test.local/ws?${query}`, {
-    headers: { Upgrade: 'websocket' },
-  });
-  expect(res.status).toBe(101);
-  const ws = res.webSocket!;
-  ws.accept();
-  const queue: any[] = [];
-  const waiters: ((m: any) => void)[] = [];
-  ws.addEventListener('message', (e) => {
-    const msg = typeof e.data === 'string' && e.data !== 'pong' ? JSON.parse(e.data) : e.data;
-    const w = waiters.shift();
-    if (w) w(msg);
-    else queue.push(msg);
-  });
-  return {
-    ws,
-    next(timeoutMs = 2000) {
-      if (queue.length) return Promise.resolve(queue.shift());
-      return new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error('no message')), timeoutMs);
-        waiters.push((m) => {
-          clearTimeout(t);
-          resolve(m);
-        });
-      });
-    },
-    async none(waitMs = 150) {
-      await new Promise((r) => setTimeout(r, waitMs));
-      expect(queue).toHaveLength(0);
-    },
-  };
-}
+import { call, connect, hubStub, send, uniq } from './helpers';
 
 describe('/ws real-time', () => {
   it('rejects plain HTTP and invalid channels', async () => {

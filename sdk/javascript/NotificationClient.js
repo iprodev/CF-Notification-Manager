@@ -3,7 +3,8 @@
  *
  * Zero dependencies. Works in browsers, Node.js 18+, Deno, Bun and Cloudflare Workers.
  *
- * Reading is public; writing needs an API key.
+ * Public channels can be read without a key. Private channels need a key with the
+ * "read" scope; writing needs "publish" or "manage" (or the master API key).
  *
  * @example Keep a list of notifications in sync (one request per poll for all channels)
  * import { NotificationClient } from './NotificationClient.js';
@@ -11,13 +12,16 @@
  * const sync = client.sync(['my-shop', 'server-alerts']);
  * const stop = sync.watch((result) => render(result.notifications));
  *
- * @example Publish (server side only — never ship your API key to browsers)
+ * @example Read private channels in an app: ship only a read-only key (scopes: ["read"])
+ * const client = new NotificationClient(url, { apiKey: 'nmk_…' });
+ *
+ * @example Publish (server side only — never ship a publish or master key to browsers)
  * const admin = new NotificationClient(url, { apiKey: process.env.API_KEY });
  * await admin.notify({ channel: 'my-shop', title: 'New order', body: 'Order #1042', format: 'text' },
  *                    { idempotencyKey: 'order-1042' });
  */
 
-export const SDK_VERSION = '2.0.0';
+export const SDK_VERSION = '2.1.0';
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
@@ -46,7 +50,8 @@ export class NotificationClient {
   /**
    * @param {string} baseUrl  Origin of the Worker, e.g. https://name.account.workers.dev
    * @param {object} [opts]
-   * @param {string} [opts.apiKey]     Needed only for write methods.
+   * @param {string} [opts.apiKey]     The master API key or a scoped key (nmk_…). Sent with every request:
+   *   reads need it only for private channels, writes always.
    * @param {number} [opts.timeoutMs=15000]
    * @param {typeof fetch} [opts.fetch] Custom fetch implementation.
    * @param {Record<string, string>} [opts.headers] Extra headers for every request.
@@ -60,7 +65,7 @@ export class NotificationClient {
     this._headers = headers ?? {};
   }
 
-  // ─── Reading (public) ──────────────────────────────────────────────────────
+  // ─── Reading (public channels need no key) ─────────────────────────────────
 
   /**
    * Incremental sync for up to 50 channels in one request.
@@ -149,7 +154,15 @@ export class NotificationClient {
     return (await this._request('GET', '/health')).data;
   }
 
-  // ─── Writing (API key required) ────────────────────────────────────────────
+  /**
+   * Describes the key in use: its scopes and channel patterns (or `admin: true`).
+   * @returns {Promise<SessionInfo>}
+   */
+  async session() {
+    return (await this._request('GET', '/auth/session', undefined, { auth: true })).data;
+  }
+
+  // ─── Writing (key required) ────────────────────────────────────────────────
 
   /**
    * Sends a notification to one channel.
@@ -191,9 +204,25 @@ export class NotificationClient {
     return (await this._request('GET', '/channels', undefined, { auth: true })).data;
   }
 
-  /** Idempotent. @returns {Promise<Channel>} */
-  async createChannel(name) {
-    return (await this._request('POST', '/channels', { name }, { auth: true })).data;
+  /**
+   * Creates a channel. Idempotent: an existing channel is returned unchanged.
+   * @param {string} name
+   * @param {{ visibility?: Visibility }} [opts]  Defaults to the server's DEFAULT_CHANNEL_VISIBILITY.
+   * @returns {Promise<Channel>}
+   */
+  async createChannel(name, { visibility } = {}) {
+    const body = visibility ? { name, visibility } : { name };
+    return (await this._request('POST', '/channels', body, { auth: true })).data;
+  }
+
+  /**
+   * Makes a channel public or private. Readers that lose access drop its notifications.
+   * @param {string} name
+   * @param {Visibility} visibility
+   * @returns {Promise<Channel>}
+   */
+  async setChannelVisibility(name, visibility) {
+    return (await this._request('PATCH', `/channels/${enc(name)}`, { visibility }, { auth: true })).data;
   }
 
   /** @returns {Promise<number>} notifications removed */
@@ -206,14 +235,36 @@ export class NotificationClient {
     return (await this._request('GET', `/channels/${enc(name)}/stats`, undefined, { auth: true })).data;
   }
 
+  // ─── API keys (master API key only) ────────────────────────────────────────
+
+  /**
+   * Creates a scoped key. The token is returned only here; store it safely.
+   * @param {{ name: string, scopes: Scope[], channels: string[], expiresInDays?: number }} input
+   *   channels: exact names, prefixes ending in "*" (e.g. "user-*"), or "*" for all.
+   * @returns {Promise<{ key: ApiKey, token: string }>}
+   */
+  async createKey(input) {
+    return (await this._request('POST', '/keys', input, { auth: true })).data;
+  }
+
+  /** @returns {Promise<ApiKey[]>} */
+  async listKeys() {
+    return (await this._request('GET', '/keys', undefined, { auth: true })).data;
+  }
+
+  /** Revokes a key at once. @returns {Promise<ApiKey>} */
+  async revokeKey(id) {
+    return (await this._request('DELETE', `/keys/${enc(id)}`, undefined, { auth: true })).data;
+  }
+
   // ─── Transport ─────────────────────────────────────────────────────────────
 
   async _request(method, path, body, { auth = false, idempotencyKey } = {}) {
     const headers = { Accept: 'application/json', ...this._headers };
-    if (auth) {
-      if (!this._apiKey) throw new NotificationAPIError('UNAUTHORIZED', 'This method needs an apiKey in the client options');
-      headers.Authorization = `Bearer ${this._apiKey}`;
+    if (auth && !this._apiKey) {
+      throw new NotificationAPIError('UNAUTHORIZED', 'This method needs an apiKey in the client options');
     }
+    if (this._apiKey) headers.Authorization = `Bearer ${this._apiKey}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
 
@@ -303,7 +354,7 @@ export class FeedSync {
     return [...this._items.values()].filter((n) => n.expiresAt > now).sort(newestFirst);
   }
 
-  /** Requested channels that did not exist at the last sync. */
+  /** Requested channels that do not exist, or that the key cannot read, at the last sync. */
   get missing() {
     return this._missing;
   }
@@ -366,8 +417,11 @@ export class FeedSync {
 
   _apply(page) {
     if (page.reset || this._cursor === undefined) this._items.clear();
-    for (const c of page.cleared) {
-      for (const [id, n] of this._items) if (n.channel === c.channel) this._items.delete(id);
+    // A cleared channel (any reason, including access_revoked) and a channel we can no longer
+    // read (listed in missing) both lose their local notifications.
+    const gone = new Set([...page.cleared.map((c) => c.channel), ...(page.missing ?? [])]);
+    if (gone.size > 0) {
+      for (const [id, n] of this._items) if (gone.has(n.channel)) this._items.delete(id);
     }
     for (const d of page.deleted) this._items.delete(d.id);
     for (const n of page.items) this._items.set(n.id, n);
@@ -435,7 +489,8 @@ export class FeedSync {
  * happens (one request per connection instead of one per poll). Reconnects with
  * exponential backoff and resumes from the last cursor, sends a "ping" heartbeat,
  * closes while the page is hidden, and falls back to `watch()` where WebSocket is
- * not available. Returns a function that stops it.
+ * not available. Stops with an UNAUTHORIZED error when the key is revoked or
+ * expires. Returns a function that stops it.
  *
  * @param {(result: SyncResult) => void} onChange
  * @param {{ onError?: (err: Error) => void, onStatus?: (status: 'connecting'|'live'|'offline') => void,
@@ -479,6 +534,8 @@ FeedSync.prototype.live = function live(onChange, opts = {}) {
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     url.searchParams.set('channels', this.channels.join(','));
     if (this._cursor) url.searchParams.set('since', this._cursor);
+    // Browsers cannot set headers on WebSockets, so the key goes in the query string.
+    if (this.client._apiKey) url.searchParams.set('token', this.client._apiKey);
 
     status('connecting');
     let opened = false;
@@ -510,6 +567,7 @@ FeedSync.prototype.live = function live(onChange, opts = {}) {
         items: msg.data?.items ?? [],
         deleted: msg.data?.deleted ?? [],
         cleared: msg.data?.cleared ?? [],
+        missing: msg.type === 'sync' ? (msg.meta?.missing ?? []) : [],
         cursor: msg.meta?.cursor,
         reset: Boolean(msg.meta?.reset),
       });
@@ -521,17 +579,35 @@ FeedSync.prototype.live = function live(onChange, opts = {}) {
     };
 
     ws.onerror = () => {};
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (socket !== ws) return;
       socket = null;
       clearTimers();
       status('offline');
+      if (event?.code === 4001) {
+        // The key expired or was revoked: reconnecting with it would fail again.
+        stopped = true;
+        onError?.(new NotificationAPIError('UNAUTHORIZED', event.reason || 'Credentials expired or revoked', { status: 401 }));
+        return;
+      }
       if (stopped || hidden()) return;
       if (!opened) {
         retry++;
+        if (retry === 1) {
+          // One HTTP sync tells a revoked key (401) apart from a network problem,
+          // and keeps the data fresh while the socket is down.
+          this.sync().then(
+            () => emit(),
+            (err) => {
+              if (err?.status === 401) {
+                stopped = true;
+                clearTimeout(reconnectTimer);
+              }
+              onError?.(err);
+            },
+          );
+        }
         onError?.(new NotificationAPIError('NETWORK_ERROR', 'WebSocket connection failed'));
-        // Keep data fresh with a single poll while the socket keeps failing.
-        if (retry === 3) this.sync().then(() => emit(), (err) => onError?.(err));
       }
       const delay = Math.min(1000 * 2 ** retry, 60_000) + Math.random() * 1000;
       reconnectTimer = setTimeout(connect, delay);
@@ -592,8 +668,14 @@ function retryAfter(response) {
  * @typedef {'info'|'success'|'warning'|'error'} NotificationType
  * @typedef {{ id: string, channel: string, title: string, body: string, bodyText: string, type: NotificationType,
  *   url?: string, data?: Record<string, unknown>, createdAt: number, updatedAt: number, expiresAt: number }} Notification
- * @typedef {{ name: string, createdAt: number, totalSent: number, lastActivityAt: number|null,
+ * @typedef {'public'|'private'} Visibility
+ * @typedef {'read'|'publish'|'manage'} Scope
+ * @typedef {{ name: string, visibility: Visibility, createdAt: number, totalSent: number, lastActivityAt: number|null,
  *   stats: { total: number, byType: Record<NotificationType, number> } }} Channel
+ * @typedef {{ id: string, name: string, hint: string, scopes: Scope[], channels: string[], createdAt: number,
+ *   expiresAt: number|null, lastUsedAt: number|null, revokedAt: number|null }} ApiKey
+ * @typedef {{ via: 'api_key'|'session'|'key', admin: boolean, keyId?: string, name?: string, scopes?: Scope[],
+ *   channels?: string[], expiresAt: number|null }} SessionInfo
  * @typedef {{ items: Notification[], deleted: {channel: string, id: string, reason: string}[],
  *   cleared: {channel: string, reason: string}[], cursor: string, hasMore: boolean, reset: boolean,
  *   missing: string[], pollAfter: number }} FeedResult

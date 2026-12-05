@@ -1,6 +1,8 @@
 //! End-to-end tests need NM_BASE_URL and NM_API_KEY (see sdk/e2e/run.sh); the others always run.
 
-use cf_notifications::{Content, FeedSyncState, NotificationClient, NotificationType, Patch, Target};
+use cf_notifications::{
+    Content, FeedSyncState, NewKey, NotificationClient, NotificationType, Patch, Scope, Target, Visibility,
+};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -171,4 +173,51 @@ async fn end_to_end() {
         _ = tokio::time::sleep(Duration::from_secs(2)) => {}
     }
     assert_eq!(seen.as_deref(), Some("Watched"));
+}
+
+#[tokio::test]
+async fn private_channels_and_scoped_keys() {
+    let Ok(base) = std::env::var("NM_BASE_URL") else { return };
+    if base.is_empty() {
+        return;
+    }
+    let admin = NotificationClient::builder(&base).api_key(std::env::var("NM_API_KEY").unwrap()).build();
+    let prefix = uniq();
+    let ch = format!("{prefix}-a");
+    assert_eq!(admin.create_channel_with(&ch, Visibility::Private).await.unwrap().visibility, Visibility::Private);
+    admin.notify(&ch, Content::new("Secret", "x").text(), None).await.unwrap();
+
+    let mut anon = NotificationClient::new(&base).sync(&[&ch]);
+    let r = anon.sync().await.unwrap();
+    assert!(r.notifications.is_empty());
+    assert_eq!(r.missing, vec![ch.clone()]);
+
+    let created = admin
+        .create_key(&NewKey {
+            name: "rust e2e".into(),
+            scopes: vec![Scope::Read],
+            channels: vec![format!("{prefix}-*")],
+            expires_in_days: Some(1),
+        })
+        .await
+        .unwrap();
+    assert!(created.token.starts_with("nmk_"));
+    let keyed = NotificationClient::builder(&base).api_key(&created.token).build();
+    assert_eq!(keyed.session().await.unwrap().scopes, vec![Scope::Read]);
+    let mut sync = keyed.sync(&[&ch]);
+    let titles: Vec<String> = sync.sync().await.unwrap().notifications.into_iter().map(|n| n.title).collect();
+    assert_eq!(titles, vec!["Secret".to_string()]);
+    let err = keyed.notify(&ch, Content::new("t", "b"), None).await.unwrap_err();
+    assert_eq!((err.code.as_str(), err.status), ("FORBIDDEN", 403));
+
+    admin.set_channel_visibility(&ch, Visibility::Public).await.unwrap();
+    assert_eq!(anon.sync().await.unwrap().notifications.len(), 1);
+    admin.set_channel_visibility(&ch, Visibility::Private).await.unwrap();
+    let r = anon.sync().await.unwrap();
+    assert!(r.notifications.is_empty());
+    assert_eq!(r.removed.len(), 1);
+
+    assert!(admin.list_keys().await.unwrap().iter().any(|k| k.id == created.key.id));
+    assert!(admin.revoke_key(&created.key.id).await.unwrap().revoked_at.is_some());
+    assert_eq!(sync.sync().await.unwrap_err().status, 401);
 }

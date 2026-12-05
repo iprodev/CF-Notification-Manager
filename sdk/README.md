@@ -17,7 +17,9 @@ Official clients for the Notification Manager API. Each one covers the whole API
 
 All SDKs follow the same rules:
 
-- **Reading is public; writing needs an API key.** Never ship the API key inside an app or a web page. Publish from your server.
+- **Public channels need no key.** For private channels pass a key with only the `read` scope; it is sent with every request (and as `?token=` on browser WebSockets). Never ship the master key or a `publish`/`manage` key inside an app or a web page. Publish from your server.
+- FeedSync drops a channel's notifications when it is cleared, made private (`access_revoked`) or listed in `missing`. `live()` stops with an `UNAUTHORIZED` error when the key is revoked or expires.
+- With the master key every SDK can also create, list and revoke scoped keys and change channel visibility.
 - `notify` and `broadcast` accept an **idempotency key**. Retrying with the same key never sends a duplicate.
 - Errors carry the API `code` (for example `INVALID_BODY`), the HTTP `status`, validation `details` and `retryAfter`. Network problems become `TIMEOUT` or `NETWORK_ERROR`.
 - FeedSync state is plain JSON (channels, cursor, items). Save it so a restart does not download everything again.

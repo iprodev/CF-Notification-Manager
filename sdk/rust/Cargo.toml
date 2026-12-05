@@ -1,6 +1,6 @@
 [package]
 name = "cf-notifications"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Client for the Notification Manager API on Cloudflare Workers: incremental sync and publishing."

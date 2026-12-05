@@ -62,7 +62,10 @@ export const patchSchema = z
   })
   .refine((v) => Object.keys(v).some((k) => k !== 'format'), { message: 'at least one field must be provided' });
 
-export const createChannelSchema = z.strictObject({ name: channelName });
+export const createChannelSchema = z.strictObject({
+  name: channelName,
+  visibility: z.enum(['public', 'private']).optional(),
+});
 
 export const loginSchema = z.object({
   username: z.string().max(256),

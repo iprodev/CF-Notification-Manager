@@ -1,14 +1,15 @@
 # CF Notification Manager
 
-A self-hosted notification API on Cloudflare Workers. You publish notifications to **channels** with an API key; websites, apps, WordPress plugins and AI agents read them without credentials and stay in sync with one efficient request.
+A self-hosted notification API on Cloudflare Workers. You publish notifications to **channels** with an API key; websites, apps, WordPress plugins and AI agents read public channels without credentials (private ones with a read-only key) and stay in sync with one efficient request.
 
 Runs entirely on a free Cloudflare account, without a domain.
 
 - **Real time:** a WebSocket at `/ws` pushes every change the moment it happens. A client stays connected all day for a handful of requests, and the admin panel uses it too.
 - **Incremental sync:** `GET /feed?channels=a,b&since=<cursor>` returns only what changed across up to 50 channels in a single request.
+- **Access control:** public or private channels, and scoped API keys (`read`, `publish`, `manage`, limited to channel patterns, with optional expiry) that you can revoke at any time. Ship apps a read-only key and keep the master key on your server.
 - **Strongly consistent storage:** a SQLite-backed Durable Object with exact counters, stable pagination and automatic expiry.
 - **Safe content:** HTML bodies are sanitized on the server, and every notification also carries a plain-text `bodyText`.
-- **Admin panel** at `/admin/`, with expiring sessions, a login lockout, a strict CSP and no CDN dependencies.
+- **Admin panel** at `/admin/`, with API key management, channel visibility, expiring sessions, a login lockout, a strict CSP and no CDN dependencies.
 - **Docs for people and agents**: `/docs/`, `/openapi.json`, `/llms.txt` and `/llms-full.txt`. All are static files, so they cost no requests.
 - **Idempotent publishing** with an `Idempotency-Key` header, so retries never create duplicates.
 - **SDKs for eight platforms**: JavaScript/TypeScript, Dart/Flutter, Kotlin, Python, Go, Rust, PHP and WordPress. Each has a sync helper that follows the efficient-polling rules for you, and all of them are tested end to end in CI.
@@ -24,9 +25,15 @@ curl -X POST https://<your-worker>.workers.dev/notify \
   -H "Idempotency-Key: order-1042" \
   -d '{"channel": "my-shop", "title": "New order", "body": "Order #1042 was placed", "format": "text", "type": "success"}'
 
-# Read and sync (public)
+# Read and sync (public channel)
 curl "https://<your-worker>.workers.dev/feed?channels=my-shop"
 curl "https://<your-worker>.workers.dev/feed?channels=my-shop&since=<meta.cursor>"
+
+# A read-only key for an app, then read a private channel with it
+curl -X POST https://<your-worker>.workers.dev/keys \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"name": "Android app", "scopes": ["read"], "channels": ["team-*"]}'
+curl -H "Authorization: Bearer nmk_…" "https://<your-worker>.workers.dev/feed?channels=team-alerts"
 ```
 
 ## Deploy
@@ -74,7 +81,7 @@ sdk/e2e/run.sh                   # every SDK against a local Worker
 | Path | Contents |
 |------|----------|
 | `src/index.ts` | Hono app: middleware, CORS, rate limiting, routes, errors |
-| `src/hub.ts` | `NotificationHub` Durable Object (SQLite schema, feed, sessions, expiry) |
+| `src/hub.ts` | `NotificationHub` Durable Object (SQLite schema, feed, sessions, keys, visibility, expiry) |
 | `src/routes/` | HTTP handlers |
 | `src/lib/` | Validation, HTML sanitizer, auth, cursors, helpers |
 | `public/` | Static files: landing page, admin panel, `_headers` |

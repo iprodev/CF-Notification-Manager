@@ -165,8 +165,12 @@ impl FeedSync {
         if page.reset || self.cursor.is_none() {
             self.items.clear();
         }
-        for c in &page.cleared {
-            self.items.retain(|_, n| n.channel != c.channel);
+        // Cleared channels (any reason, including access_revoked) and channels the key can
+        // no longer read (listed in missing) lose their local notifications.
+        let gone: std::collections::HashSet<&str> =
+            page.cleared.iter().map(|c| c.channel.as_str()).chain(page.missing.iter().map(String::as_str)).collect();
+        if !gone.is_empty() {
+            self.items.retain(|_, n| !gone.contains(n.channel.as_str()));
         }
         for d in &page.deleted {
             self.items.remove(&d.id);

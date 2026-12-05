@@ -150,9 +150,18 @@ func (s *FeedSync) applyLocked(page *FeedResult) {
 	if page.Reset || s.cursor == "" {
 		s.items = map[string]Notification{}
 	}
+	// Cleared channels (any reason, including access_revoked) and channels the key can no
+	// longer read (listed in Missing) lose their local notifications.
+	gone := map[string]bool{}
 	for _, c := range page.Cleared {
+		gone[c.Channel] = true
+	}
+	for _, ch := range page.Missing {
+		gone[ch] = true
+	}
+	if len(gone) > 0 {
 		for id, n := range s.items {
-			if n.Channel == c.Channel {
+			if gone[n.Channel] {
 				delete(s.items, id)
 			}
 		}

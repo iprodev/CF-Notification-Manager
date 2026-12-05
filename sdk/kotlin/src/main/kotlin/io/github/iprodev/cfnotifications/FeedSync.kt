@@ -89,7 +89,10 @@ public class FeedSync internal constructor(
 
     private fun apply(page: FeedResult) {
         if (page.reset || cursor == null) items.clear()
-        page.cleared.forEach { c -> items.values.removeAll { it.channel == c.channel } }
+        // Cleared channels (any reason, including access_revoked) and channels the key can
+        // no longer read (listed in missing) lose their local notifications.
+        val gone = page.cleared.map { it.channel }.toSet() + page.missing
+        if (gone.isNotEmpty()) items.values.removeAll { it.channel in gone }
         page.deleted.forEach { items.remove(it.id) }
         page.items.forEach { items[it.id] = it }
         cursor = page.cursor
@@ -106,6 +109,8 @@ public class FeedSync internal constructor(
      * first sync and whenever something changed; reconnects with exponential backoff
      * and resumes from the last cursor. OkHttp sends protocol pings every minute.
      * Collect it inside `repeatOnLifecycle` so the socket closes in the background.
+     * When the key is revoked or expires, an `UNAUTHORIZED` error goes to [onError]
+     * and the flow completes.
      */
     public fun live(onError: (Throwable) -> Unit = {}, onStatus: (String) -> Unit = {}): Flow<SyncResult> = channelFlow {
         var retry = 0
@@ -123,13 +128,22 @@ public class FeedSync internal constructor(
                 }
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     webSocket.close(1000, null)
-                    messages.close()
+                    if (code == CLOSE_UNAUTHORIZED) {
+                        messages.close(NotificationApiException("UNAUTHORIZED", reason.ifEmpty { "Credentials expired or revoked" }, 401))
+                    } else {
+                        messages.close()
+                    }
                 }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     messages.close()
                 }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    messages.close(NotificationApiException("NETWORK_ERROR", t.message ?: t.toString(), cause = t))
+                    val error = if (response?.code == 401) {
+                        NotificationApiException("UNAUTHORIZED", "Invalid, expired or revoked key", 401, cause = t)
+                    } else {
+                        NotificationApiException("NETWORK_ERROR", t.message ?: t.toString(), cause = t)
+                    }
+                    messages.close(error)
                 }
             })
             try {
@@ -149,6 +163,8 @@ public class FeedSync internal constructor(
                 throw e
             } catch (e: Exception) {
                 onError(e)
+                // Reconnecting with a revoked or expired key would fail again.
+                if (e is NotificationApiException && e.status == 401) return@channelFlow
             } finally {
                 socket.cancel()
             }
@@ -192,3 +208,5 @@ public class FeedSync internal constructor(
         }
     }
 }
+
+private const val CLOSE_UNAUTHORIZED = 4001

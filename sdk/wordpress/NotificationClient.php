@@ -23,6 +23,9 @@
  *       'capability'    => 'manage_options',
  *       'sync_interval' => 600,                                // seconds
  *       'max_notices'   => 5,
+ *       // Only for private channels: a key with just the "read" scope (never a
+ *       // publish/manage key or the master key — plugin files are readable by others).
+ *       'api_key'       => 'nmk_…',
  *   ]);
  *   $cfn->register();
  *
@@ -44,7 +47,7 @@ if ( class_exists( AdminNotice::class ) ) {
 
 class AdminNotice {
 
-	public const VERSION = '2.0.0';
+	public const VERSION = '2.1.0';
 
 	private const ALLOWED_TYPES  = [ 'info', 'success', 'warning', 'error' ];
 	private const MAX_DISMISSED  = 200;
@@ -91,6 +94,7 @@ class AdminNotice {
 			'sync_interval' => 600,
 			'max_notices'   => 5,
 			'timeout'       => 5,
+			'api_key'       => '',
 		];
 		// v1 called the interval "cache_ttl".
 		if ( isset( $config['cache_ttl'] ) && ! isset( $config['sync_interval'] ) ) {
@@ -290,6 +294,9 @@ class AdminNotice {
 			'user-agent' => 'WordPress/CfNotifications-' . self::VERSION,
 			'headers'    => [ 'Accept' => 'application/json' ],
 		];
+		if ( (string) $this->config['api_key'] !== '' ) {
+			$args['headers']['Authorization'] = 'Bearer ' . (string) $this->config['api_key'];
+		}
 
 		for ( $page = 0; $page < self::MAX_PAGES; $page++ ) {
 			$query = [ 'channels' => implode( ',', $this->channels ), 'limit' => 100 ];
@@ -335,7 +342,8 @@ class AdminNotice {
 	}
 
 	/**
-	 * Applies one /feed response: cleared channels, then deletions, then new or edited items.
+	 * Applies one /feed response: cleared channels (and channels the key cannot read, listed
+	 * in meta.missing), then deletions, then new or edited items.
 	 *
 	 * @param array<string,mixed> $state
 	 * @param array<string,mixed> $data
@@ -345,9 +353,16 @@ class AdminNotice {
 	private function apply( array $state, array $data, array $meta ): array {
 		$items = ( $state['cursor'] === null || ! empty( $meta['reset'] ) ) ? [] : (array) $state['items'];
 
+		$gone = [];
 		foreach ( (array) ( $data['cleared'] ?? [] ) as $c ) {
+			$gone[ (string) ( $c['channel'] ?? '' ) ] = true;
+		}
+		foreach ( (array) ( $meta['missing'] ?? [] ) as $missing ) {
+			$gone[ (string) $missing ] = true;
+		}
+		if ( $gone ) {
 			foreach ( $items as $id => $n ) {
-				if ( ( $n['channel'] ?? '' ) === ( $c['channel'] ?? null ) ) {
+				if ( isset( $gone[ (string) ( $n['channel'] ?? '' ) ] ) ) {
 					unset( $items[ $id ] );
 				}
 			}

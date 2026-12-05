@@ -140,6 +140,43 @@ class EndToEndTests(unittest.TestCase):
         self.reader.sync([ch]).run_forever(on_change, stop=stop)
         self.assertEqual(seen[0].notifications[0].title, "Watched")
 
+    def test_private_channels_and_scoped_keys(self):
+        prefix = uniq("pyp")
+        ch = f"{prefix}-a"
+        self.assertEqual(self.admin.create_channel(ch, visibility="private")["visibility"], "private")
+        self.admin.notify(ch, "Secret", "x", format="text")
+
+        anon = self.reader.sync([ch])
+        r = anon.sync()
+        self.assertEqual(r.notifications, [])
+        self.assertEqual(r.missing, [ch])
+
+        created = self.admin.create_key("py e2e", ["read"], [f"{prefix}-*"], expires_in_days=1)
+        token = created["token"]
+        self.assertTrue(token.startswith("nmk_"))
+        reader = NotificationClient(BASE, api_key=token)
+        self.assertEqual(reader.session()["scopes"], ["read"])
+        sync = reader.sync([ch])
+        self.assertEqual([n.title for n in sync.sync().notifications], ["Secret"])
+        self.assertEqual(len(reader.get_notifications(ch).notifications), 1)
+        with self.assertRaises(NotificationAPIError) as ctx:
+            reader.notify(ch, "t", "b")
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("FORBIDDEN", 403))
+
+        self.admin.set_channel_visibility(ch, "public")
+        self.assertEqual(len(anon.sync().notifications), 1)
+        self.admin.set_channel_visibility(ch, "private")
+        r = anon.sync()
+        self.assertEqual(r.notifications, [])
+        self.assertEqual(len(r.removed), 1)
+
+        key_id = created["key"]["id"]
+        self.assertTrue(any(k["id"] == key_id for k in self.admin.list_keys()))
+        self.assertIsNotNone(self.admin.revoke_key(key_id)["revokedAt"])
+        with self.assertRaises(NotificationAPIError) as ctx:
+            sync.sync()
+        self.assertEqual(ctx.exception.status, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

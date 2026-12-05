@@ -1,4 +1,13 @@
 import { DurableObject } from 'cloudflare:workers';
+import {
+  principalCanRead,
+  type ApiKeyInfo,
+  type Principal,
+  type ReadResult,
+  type ReaderCred,
+  type Scope,
+  type Visibility,
+} from './types';
 import type {
   ChannelWithStats,
   JsonObject,
@@ -125,6 +134,30 @@ WHEN OLD.type <> NEW.type BEGIN
 END;
 `;
 
+/** Schema changes after version 1, applied in order (meta.schema holds the current version). */
+const MIGRATIONS: string[] = [
+  // v2: access control
+  `ALTER TABLE channels ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public';
+   ALTER TABLE channels ADD COLUMN reopened_seq INTEGER NOT NULL DEFAULT 0;
+   CREATE TABLE IF NOT EXISTS api_keys (
+     id TEXT PRIMARY KEY,
+     name TEXT NOT NULL,
+     token_hash TEXT NOT NULL UNIQUE,
+     hint TEXT NOT NULL,
+     scopes TEXT NOT NULL,
+     channels TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     expires_at INTEGER,
+     last_used_at INTEGER,
+     revoked_at INTEGER
+   );`,
+];
+
+const KEY_TOUCH_INTERVAL_MS = 60 * 60_000;
+const KEY_RETENTION_MS = 30 * 24 * 60 * 60_000;
+/** Close code sent when a socket's credentials were revoked or expired. */
+const CLOSE_UNAUTHORIZED = 4001;
+
 type Row = Record<string, SqlStorageValue>;
 
 /** One change, collected during a transaction and pushed to WebSocket clients after it commits. */
@@ -136,6 +169,34 @@ type Change =
 interface SocketAttachment {
   channels: string[];
   connectedAt: number;
+  principal: Principal | null;
+}
+
+interface KeyRow extends Row {
+  id: string;
+  name: string;
+  token_hash: string;
+  hint: string;
+  scopes: string;
+  channels: string;
+  created_at: number;
+  expires_at: number | null;
+  last_used_at: number | null;
+  revoked_at: number | null;
+}
+
+function toKeyInfo(r: KeyRow): ApiKeyInfo {
+  return {
+    id: r.id,
+    name: r.name,
+    hint: r.hint,
+    scopes: JSON.parse(r.scopes) as Scope[],
+    channels: JSON.parse(r.channels) as string[],
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+    lastUsedAt: r.last_used_at,
+    revokedAt: r.revoked_at,
+  };
 }
 
 interface NotificationRow extends Row {
@@ -155,6 +216,8 @@ interface NotificationRow extends Row {
 
 interface ChannelRow extends Row {
   name: string;
+  visibility: string;
+  reopened_seq: number;
   created_at: number;
   total_sent: number;
   last_seq: number;
@@ -186,6 +249,7 @@ function toChannel(r: ChannelRow): ChannelWithStats {
   const byType = { info: r.n_info, success: r.n_success, warning: r.n_warning, error: r.n_error };
   return {
     name: r.name,
+    visibility: r.visibility === 'private' ? 'private' : 'public',
     createdAt: r.created_at,
     totalSent: r.total_sent,
     lastActivityAt: r.last_activity_at,
@@ -211,6 +275,13 @@ export class NotificationHub extends DurableObject<Env> {
     this.sql = ctx.storage.sql;
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec(SCHEMA);
+      this.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', 1)");
+      for (let v = this.metaNumber('schema'); v - 1 < MIGRATIONS.length; v++) {
+        this.ctx.storage.transactionSync(() => {
+          this.sql.exec(MIGRATIONS[v - 1]!);
+          this.sql.exec("UPDATE meta SET value = ? WHERE key = 'schema'", v + 1);
+        });
+      }
     });
     // Heartbeats are answered by the runtime without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
@@ -256,10 +327,28 @@ export class NotificationHub extends DurableObject<Env> {
     return this.first<{ n: number }>('SELECT COUNT(*) AS n FROM notifications WHERE channel = ?', name)?.n ?? 0;
   }
 
-  private ensureChannel(name: string, now: number): boolean {
+  private defaultVisibility(): Visibility {
+    return String(this.env.DEFAULT_CHANNEL_VISIBILITY) === 'private' ? 'private' : 'public';
+  }
+
+  private ensureChannel(name: string, now: number, visibility?: Visibility): boolean {
     if (this.first('SELECT 1 AS x FROM channels WHERE name = ?', name)) return false;
-    this.sql.exec('INSERT INTO channels (name, created_at) VALUES (?, ?)', name, now);
+    this.sql.exec(
+      'INSERT INTO channels (name, created_at, visibility) VALUES (?, ?, ?)',
+      name,
+      now,
+      visibility ?? this.defaultVisibility(),
+    );
     return true;
+  }
+
+  private visibilityOf(names: string[]): Map<string, Visibility> {
+    if (names.length === 0) return new Map();
+    const rows = this.all<{ name: string; visibility: string }>(
+      `SELECT name, visibility FROM channels WHERE name IN (${placeholders(names.length)})`,
+      ...names,
+    );
+    return new Map(rows.map((r) => [r.name, r.visibility === 'private' ? 'private' : 'public']));
   }
 
   private touchChannel(name: string, seq: number, now: number): void {
@@ -328,8 +417,8 @@ export class NotificationHub extends DurableObject<Env> {
 
   // ─── Channels ───────────────────────────────────────────────────────────────
 
-  async createChannel(name: string): Promise<{ channel: ChannelWithStats; created: boolean }> {
-    const created = this.ensureChannel(name, Date.now());
+  async createChannel(name: string, visibility?: Visibility): Promise<{ channel: ChannelWithStats; created: boolean }> {
+    const created = this.ensureChannel(name, Date.now(), visibility);
     return { channel: toChannel(this.channelRow(name)!), created };
   }
 
@@ -455,20 +544,36 @@ export class NotificationHub extends DurableObject<Env> {
     return result;
   }
 
-  async getNotification(channel: string, id: string): Promise<Notification | null> {
+  async getNotification(
+    channel: string,
+    id: string,
+    cred: ReaderCred = null,
+  ): Promise<ReadResult<Notification | null>> {
+    const principal = this.readerPrincipal(cred);
+    if (principal === 'invalid') return { ok: false, code: 'UNAUTHORIZED' };
+    if (!this.canReadChannel(principal, channel)) return { ok: true, value: null };
     const row = this.first<NotificationRow>(
       'SELECT * FROM notifications WHERE id = ? AND channel = ? AND expires_at > ?',
       id,
       channel,
       Date.now(),
     );
-    return row ? toNotification(row) : null;
+    return { ok: true, value: row ? toNotification(row) : null };
   }
 
   /** Returns null when the channel does not exist. */
-  async listNotifications(channel: string, q: ListQuery): Promise<ListResult | null> {
-    if (!this.channelRow(channel)) return null;
+  async listNotifications(
+    channel: string,
+    q: ListQuery,
+    cred: ReaderCred = null,
+  ): Promise<ReadResult<ListResult | null>> {
+    const principal = this.readerPrincipal(cred);
+    if (principal === 'invalid') return { ok: false, code: 'UNAUTHORIZED' };
+    if (!this.canReadChannel(principal, channel)) return { ok: true, value: null };
+    return { ok: true, value: this.listRows(channel, q) };
+  }
 
+  private listRows(channel: string, q: ListQuery): ListResult {
     const desc = q.order === 'desc';
     const params: unknown[] = [channel, Date.now()];
     let where = 'channel = ? AND expires_at > ?';
@@ -555,27 +660,42 @@ export class NotificationHub extends DurableObject<Env> {
 
   // ─── Feed (incremental sync for polling clients) ────────────────────────────
 
-  async feed(channels: string[], since: number | null, limit: number): Promise<FeedResult> {
+  async feed(
+    channels: string[],
+    since: number | null,
+    limit: number,
+    cred: ReaderCred = null,
+  ): Promise<ReadResult<FeedResult>> {
+    const principal = this.readerPrincipal(cred);
+    if (principal === 'invalid') return { ok: false, code: 'UNAUTHORIZED' };
+    return { ok: true, value: this.feedFor(channels, since, limit, principal) };
+  }
+
+  /** /feed for one principal: private channels it cannot read behave as missing. */
+  private feedFor(requested: string[], since: number | null, limit: number, principal: Principal | null): FeedResult {
     const now = Date.now();
     const head = this.metaNumber('seq');
-    const existing = this.all<{ name: string; last_seq: number }>(
-      `SELECT name, last_seq FROM channels WHERE name IN (${placeholders(channels.length)})`,
-      ...channels,
+    const rows = this.all<{ name: string; last_seq: number; visibility: string; reopened_seq: number }>(
+      `SELECT name, last_seq, visibility, reopened_seq FROM channels WHERE name IN (${placeholders(requested.length)})`,
+      ...requested,
     );
+    const existing = rows.filter((r) => principalCanRead(principal, r.name, r.visibility as Visibility));
+    const blocked = new Set(rows.filter((r) => !existing.includes(r)).map((r) => r.name));
+    const channels = requested.filter((c) => !blocked.has(c));
     const existingNames = new Set(existing.map((r) => r.name));
-    const missing = channels.filter((c) => !existingNames.has(c));
+    const missing = requested.filter((c) => !existingNames.has(c));
     const empty = { deleted: [], cleared: [], missing };
+    if (channels.length === 0) {
+      return { ...empty, items: [], cursor: head, hasMore: false, reset: false };
+    }
 
-    const snapshot = (reset: boolean): FeedResult => {
-      const rows = this.all<NotificationRow>(
-        `SELECT * FROM notifications WHERE channel IN (${placeholders(channels.length)}) AND expires_at > ?
-         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-        ...channels,
-        now,
-        limit,
-      );
-      return { ...empty, items: rows.map(toNotification), cursor: head, hasMore: false, reset };
-    };
+    const snapshot = (reset: boolean): FeedResult => ({
+      ...empty,
+      items: this.newestItems(channels, limit, now),
+      cursor: head,
+      hasMore: false,
+      reset,
+    });
 
     if (since === null) return snapshot(false);
     if (since > head || since < this.metaNumber('tombstone_floor')) return snapshot(true);
@@ -631,8 +751,25 @@ export class NotificationHub extends DurableObject<Env> {
         result.cleared.push({ channel: change.tomb.channel, reason: change.tomb.reason as ClearReason });
       }
     }
+
+    // Channels that became public after the cursor: readers who could not see them before get their current items.
+    const reopened = existing.filter((r) => r.reopened_seq > since).map((r) => r.name);
+    if (!hasMore && reopened.length > 0) {
+      const seen = new Set(result.items.map((n) => n.id));
+      for (const n of this.newestItems(reopened, limit, now)) if (!seen.has(n.id)) result.items.push(n);
+    }
     result.items.sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1));
     return result;
+  }
+
+  private newestItems(channels: string[], limit: number, now: number): Notification[] {
+    return this.all<NotificationRow>(
+      `SELECT * FROM notifications WHERE channel IN (${placeholders(channels.length)}) AND expires_at > ?
+       ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      ...channels,
+      now,
+      limit,
+    ).map(toNotification);
   }
 
   // ─── Real-time (WebSocket hibernation) ──────────────────────────────────────
@@ -647,6 +784,11 @@ export class NotificationHub extends DurableObject<Env> {
       return new Response('Too many connections', { status: 503, headers: { 'Retry-After': '60' } });
     }
     const channels = (url.searchParams.get('channels') ?? '').split(',').filter(Boolean);
+    const tokenHash = request.headers.get('x-nm-token-hash');
+    const cred: ReaderCred =
+      request.headers.get('x-nm-master') === '1' ? { master: true } : tokenHash ? { tokenHash } : null;
+    const principal = this.readerPrincipal(cred);
+    if (principal === 'invalid') return new Response('Unauthorized', { status: 401 });
     const sinceRaw = url.searchParams.get('since');
     const since = sinceRaw === null ? null : Number(sinceRaw);
     if (channels.length === 0 || (since !== null && !Number.isSafeInteger(since))) {
@@ -658,13 +800,13 @@ export class NotificationHub extends DurableObject<Env> {
     const server = pair[1];
     const tags = channels.length <= MAX_TAGS_PER_SOCKET ? channels.map((c) => `ch:${c}`) : [MULTI_TAG];
     this.ctx.acceptWebSocket(server, tags);
-    const attachment: SocketAttachment = { channels, connectedAt: Date.now() };
+    const attachment: SocketAttachment = { channels, connectedAt: Date.now(), principal };
     server.serializeAttachment(attachment);
 
     // Catch-up: the same pages /feed would return, so clients need no extra request.
     let cursor = since;
     for (let page = 0; page < MAX_SYNC_PAGES; page++) {
-      const result = await this.feed(channels, cursor, 100);
+      const result = this.feedFor(channels, cursor, 100, principal);
       server.send(
         JSON.stringify({
           type: 'sync',
@@ -693,20 +835,33 @@ export class NotificationHub extends DurableObject<Env> {
       else byChannel.set(c.channel, [c]);
     }
 
+    const visibility = this.visibilityOf([...byChannel.keys()]);
+    const now = Date.now();
     const perSocket = new Map<WebSocket, Change[]>();
-    const add = (ws: WebSocket, list: Change[]) => {
+    const attachments = new Map<WebSocket, SocketAttachment | null>();
+    const attachmentOf = (ws: WebSocket) => {
+      if (!attachments.has(ws)) attachments.set(ws, ws.deserializeAttachment() as SocketAttachment | null);
+      return attachments.get(ws)!;
+    };
+    const add = (ws: WebSocket, channel: string, list: Change[]) => {
+      const principal = attachmentOf(ws)?.principal ?? null;
+      if (principal?.expiresAt && principal.expiresAt <= now) {
+        this.closeSocket(ws, CLOSE_UNAUTHORIZED, 'credentials expired');
+        return;
+      }
+      // Deleted channels are no longer in the table; their final "cleared" event goes to every follower.
+      if (!principalCanRead(principal, channel, visibility.get(channel) ?? 'public')) return;
       const existing = perSocket.get(ws);
       if (existing) existing.push(...list);
       else perSocket.set(ws, [...list]);
     };
     for (const [channel, list] of byChannel) {
-      for (const ws of this.ctx.getWebSockets(`ch:${channel}`)) add(ws, list);
+      for (const ws of this.ctx.getWebSockets(`ch:${channel}`)) add(ws, channel, list);
     }
     for (const ws of this.ctx.getWebSockets(MULTI_TAG)) {
-      const att = ws.deserializeAttachment() as SocketAttachment | null;
-      for (const channel of att?.channels ?? []) {
+      for (const channel of attachmentOf(ws)?.channels ?? []) {
         const list = byChannel.get(channel);
-        if (list) add(ws, list);
+        if (list) add(ws, channel, list);
       }
     }
 
@@ -798,17 +953,161 @@ export class NotificationHub extends DurableObject<Env> {
     return result;
   }
 
-  async validateSession(tokenHash: string): Promise<number | null> {
-    const row = this.first<{ expires_at: number }>(
-      'SELECT expires_at FROM sessions WHERE token_hash = ? AND expires_at > ?',
-      tokenHash,
-      Date.now(),
-    );
-    return row?.expires_at ?? null;
-  }
-
   async revokeSession(tokenHash: string): Promise<void> {
     this.sql.exec('DELETE FROM sessions WHERE token_hash = ?', tokenHash);
+    this.closeSocketsWhere((p) => p?.tokenHash === tokenHash, 'logged out');
+  }
+
+  // ─── Access control ─────────────────────────────────────────────────────────
+
+  /** Resolves a session token or API key hash to a principal (null if unknown, expired or revoked). */
+  async resolveToken(tokenHash: string): Promise<Principal | null> {
+    return this.principalFor(tokenHash);
+  }
+
+  private principalFor(tokenHash: string): Principal | null {
+    const now = Date.now();
+    const session = this.first<{ expires_at: number }>(
+      'SELECT expires_at FROM sessions WHERE token_hash = ? AND expires_at > ?',
+      tokenHash,
+      now,
+    );
+    if (session) return { kind: 'admin', via: 'session', expiresAt: session.expires_at, tokenHash };
+
+    const key = this.first<KeyRow>(
+      `SELECT * FROM api_keys WHERE token_hash = ? AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > ?)`,
+      tokenHash,
+      now,
+    );
+    if (!key) return null;
+    if (key.last_used_at === null || now - key.last_used_at > KEY_TOUCH_INTERVAL_MS) {
+      this.sql.exec('UPDATE api_keys SET last_used_at = ? WHERE id = ?', now, key.id);
+    }
+    const info = toKeyInfo(key);
+    return {
+      kind: 'key',
+      keyId: info.id,
+      name: info.name,
+      scopes: info.scopes,
+      channels: info.channels,
+      expiresAt: info.expiresAt,
+      tokenHash,
+    };
+  }
+
+  private readerPrincipal(cred: ReaderCred): Principal | null | 'invalid' {
+    if (!cred) return null;
+    if ('master' in cred) return { kind: 'admin', via: 'api_key', expiresAt: null };
+    return this.principalFor(cred.tokenHash) ?? 'invalid';
+  }
+
+  private canReadChannel(principal: Principal | null, channel: string): boolean {
+    const row = this.channelRow(channel);
+    return row !== null && principalCanRead(principal, channel, row.visibility as Visibility);
+  }
+
+  async createKey(input: {
+    id: string;
+    name: string;
+    tokenHash: string;
+    hint: string;
+    scopes: Scope[];
+    channels: string[];
+    expiresAt: number | null;
+  }): Promise<ApiKeyInfo> {
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO api_keys (id, name, token_hash, hint, scopes, channels, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.id,
+      input.name,
+      input.tokenHash,
+      input.hint,
+      JSON.stringify(input.scopes),
+      JSON.stringify(input.channels),
+      now,
+      input.expiresAt,
+    );
+    await this.scheduleAlarm();
+    return toKeyInfo(this.first<KeyRow>('SELECT * FROM api_keys WHERE id = ?', input.id)!);
+  }
+
+  async listKeys(): Promise<ApiKeyInfo[]> {
+    return this.all<KeyRow>('SELECT * FROM api_keys ORDER BY created_at DESC').map(toKeyInfo);
+  }
+
+  /** Revokes a key at once: reads fail immediately and its open sockets are closed. */
+  async revokeKey(id: string): Promise<ApiKeyInfo | null> {
+    const row = this.first<KeyRow>('SELECT * FROM api_keys WHERE id = ?', id);
+    if (!row) return null;
+    if (row.revoked_at === null) {
+      this.sql.exec('UPDATE api_keys SET revoked_at = ? WHERE id = ?', Date.now(), id);
+      this.closeSocketsWhere((p) => p?.kind === 'key' && p.keyId === id, 'key revoked');
+    }
+    return toKeyInfo(this.first<KeyRow>('SELECT * FROM api_keys WHERE id = ?', id)!);
+  }
+
+  /**
+   * Makes a channel public or private.
+   * - private: followers that lose access get a "cleared" event (reason access_revoked); /feed lists the
+   *   channel in meta.missing for them.
+   * - public: the change gets a sequence number, so followers that could not read the channel receive its
+   *   current items (over WebSockets now, and from /feed on their next call).
+   */
+  async setVisibility(name: string, visibility: Visibility): Promise<ChannelWithStats | null> {
+    const row = this.channelRow(name);
+    if (!row) return null;
+    if (row.visibility === visibility) return toChannel(row);
+
+    if (visibility === 'public') {
+      this.mutate(() => {
+        const seq = this.nextSeq();
+        this.sql.exec(
+          "UPDATE channels SET visibility = 'public', last_seq = ?, reopened_seq = ? WHERE name = ?",
+          seq,
+          seq,
+          name,
+        );
+        for (const notification of this.newestItems([name], 100, Date.now())) {
+          this.changes.push({ seq, channel: name, notification });
+        }
+      });
+      return toChannel(this.channelRow(name)!);
+    }
+
+    this.sql.exec("UPDATE channels SET visibility = 'private' WHERE name = ?", name);
+    const message = JSON.stringify({
+      type: 'changes',
+      data: { items: [], deleted: [], cleared: [{ channel: name, reason: 'access_revoked' }] },
+      meta: { cursor: String(this.metaNumber('seq')) },
+    });
+    const sockets = new Set([...this.ctx.getWebSockets(`ch:${name}`), ...this.ctx.getWebSockets(MULTI_TAG)]);
+    for (const ws of sockets) {
+      const att = ws.deserializeAttachment() as SocketAttachment | null;
+      if (!att?.channels.includes(name) || principalCanRead(att.principal, name, 'private')) continue;
+      try {
+        ws.send(message);
+      } catch {
+        /* closing */
+      }
+    }
+    return toChannel(this.channelRow(name)!);
+  }
+
+  private closeSocket(ws: WebSocket, code: number, reason: string): void {
+    try {
+      ws.close(code, reason);
+    } catch {
+      /* already closed */
+    }
+  }
+
+  private closeSocketsWhere(test: (p: Principal | null) => boolean, reason: string): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as SocketAttachment | null;
+      if (test(att?.principal ?? null)) this.closeSocket(ws, CLOSE_UNAUTHORIZED, reason);
+    }
   }
 
   // ─── Housekeeping ───────────────────────────────────────────────────────────
@@ -839,6 +1138,11 @@ export class NotificationHub extends DurableObject<Env> {
       }
 
       this.sql.exec('DELETE FROM sessions WHERE expires_at <= ?', now);
+      this.sql.exec(
+        'DELETE FROM api_keys WHERE revoked_at <= ? OR (expires_at IS NOT NULL AND expires_at <= ?)',
+        now - KEY_RETENTION_MS,
+        now - KEY_RETENTION_MS,
+      );
       this.sql.exec('DELETE FROM idempotency WHERE created_at <= ?', now - IDEMPOTENCY_TTL_MS);
       this.sql.exec(
         'DELETE FROM login_attempts WHERE locked_until <= ? AND window_start <= ?',

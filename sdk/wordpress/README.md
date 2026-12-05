@@ -28,3 +28,18 @@ How it behaves:
 - Bodies pass through `wp_kses_post`. Titles and links are escaped, and text gets `dir="auto"` for RTL languages.
 
 `fetchNotifications()` (the v1 API) still works. `clearCache()` forces a sync on the next page load.
+
+## Private channels
+
+To show notices from private channels, add an `api_key` with **only the `read` scope**, limited to the plugin's channels. Plugin files can be read by anyone who installs the plugin, so never use the master key or a key that can publish:
+
+```php
+$cfn = new \CfNotifications\AdminNotice([
+    'api_base_url' => 'https://your-worker.workers.dev',
+    'channel'      => ['my-plugin-customers'],
+    'notice_id'    => 'my_plugin',
+    'api_key'      => 'nmk_…',   // scopes: ["read"], channels: ["my-plugin-*"]
+]);
+```
+
+If the key is revoked, the plugin keeps what it already showed and backs off as during an outage.

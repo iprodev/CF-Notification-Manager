@@ -8,7 +8,8 @@ namespace CfNotifications;
  * Notification Manager API — PHP SDK (v2)
  *
  * One file, no dependencies besides ext-curl and ext-json. PHP 8.1+.
- * Reading is public; writing needs an API key.
+ * Public channels can be read without a key. Private channels need a key with the
+ * "read" scope; writing needs "publish" or "manage" (or the master API key).
  *
  * Keep a local copy in sync (one request per poll, state stored by you):
  *
@@ -43,7 +44,7 @@ class ApiException extends \RuntimeException
 
 class NotificationClient
 {
-    public const VERSION = '2.0.0';
+    public const VERSION = '2.1.0';
 
     private string $baseUrl;
     private ?string $apiKey;
@@ -51,6 +52,8 @@ class NotificationClient
 
     /**
      * @param int|array{apiKey?: string, timeout?: int} $options  An int is the timeout in seconds (v1 signature).
+     *   apiKey: the master API key or a scoped key (nmk_…). It is sent with every request:
+     *   reads need it only for private channels, writes always.
      */
     public function __construct(string $baseUrl, int|array $options = [])
     {
@@ -62,7 +65,7 @@ class NotificationClient
         $this->timeout = (int) ($options['timeout'] ?? 15);
     }
 
-    // ─── Reading (public) ────────────────────────────────────────────────────
+    // ─── Reading (public channels need no key) ───────────────────────────────
 
     /**
      * Snapshot (no $since) or the changes after $since, for up to 50 channels.
@@ -217,9 +220,24 @@ class NotificationClient
         return $this->request('GET', '/channels', null, true)['data'];
     }
 
-    public function createChannel(string $name): array
+    /**
+     * Idempotent: an existing channel is returned unchanged.
+     *
+     * @param string|null $visibility 'public' or 'private'; null uses the server default.
+     */
+    public function createChannel(string $name, ?string $visibility = null): array
     {
-        return $this->request('POST', '/channels', ['name' => $name], true)['data'];
+        $body = ['name' => $name];
+        if ($visibility !== null) {
+            $body['visibility'] = $visibility;
+        }
+        return $this->request('POST', '/channels', $body, true)['data'];
+    }
+
+    /** Makes a channel 'public' or 'private'. Readers that lose access drop its notifications. */
+    public function setChannelVisibility(string $name, string $visibility): array
+    {
+        return $this->request('PATCH', '/channels/' . rawurlencode($name), ['visibility' => $visibility], true)['data'];
     }
 
     /** @return int notifications removed */
@@ -233,6 +251,41 @@ class NotificationClient
         return $this->request('GET', '/channels/' . rawurlencode($name) . '/stats', null, true)['data'];
     }
 
+    /** Describes the key in use: its scopes and channel patterns, or admin => true. */
+    public function session(): array
+    {
+        return $this->request('GET', '/auth/session', null, true)['data'];
+    }
+
+    // ─── API keys (master API key only) ──────────────────────────────────────
+
+    /**
+     * Creates a scoped key. Returns ['key' => [...], 'token' => 'nmk_…']; the token is shown only once.
+     *
+     * @param string[] $scopes   any of 'read', 'publish', 'manage'
+     * @param string[] $channels exact names, prefixes ending in '*' (e.g. 'user-*'), or '*'
+     */
+    public function createKey(string $name, array $scopes, array $channels, ?int $expiresInDays = null): array
+    {
+        $body = ['name' => $name, 'scopes' => array_values($scopes), 'channels' => array_values($channels)];
+        if ($expiresInDays !== null) {
+            $body['expiresInDays'] = $expiresInDays;
+        }
+        return $this->request('POST', '/keys', $body, true)['data'];
+    }
+
+    /** @return array[] */
+    public function listKeys(): array
+    {
+        return $this->request('GET', '/keys', null, true)['data'];
+    }
+
+    /** Revokes a key at once. */
+    public function revokeKey(string $id): array
+    {
+        return $this->request('DELETE', '/keys/' . rawurlencode($id), null, true)['data'];
+    }
+
     // ─── Transport ───────────────────────────────────────────────────────────
 
     /**
@@ -242,10 +295,10 @@ class NotificationClient
     private function request(string $method, string $path, ?array $body = null, bool $auth = false, ?string $idempotencyKey = null): array
     {
         $headers = ['Accept: application/json', 'User-Agent: cf-notifications-php/' . self::VERSION];
-        if ($auth) {
-            if (!$this->apiKey) {
-                throw new ApiException('UNAUTHORIZED', 'This method needs the apiKey option');
-            }
+        if ($auth && !$this->apiKey) {
+            throw new ApiException('UNAUTHORIZED', 'This method needs the apiKey option');
+        }
+        if ($this->apiKey) {
             $headers[] = 'Authorization: Bearer ' . $this->apiKey;
         }
         if ($body !== null) {
@@ -427,9 +480,12 @@ class FeedSync
         if ($page['reset'] || $this->cursor === null) {
             $this->items = [];
         }
-        foreach ($page['cleared'] as $c) {
+        // Cleared channels (any reason, including access_revoked) and channels the key can no
+        // longer read (listed in missing) lose their local notifications.
+        $gone = array_flip(array_merge(array_column($page['cleared'], 'channel'), $page['missing'] ?? []));
+        if ($gone) {
             foreach ($this->items as $id => $n) {
-                if (($n['channel'] ?? '') === $c['channel']) {
+                if (isset($gone[$n['channel'] ?? ''])) {
                     unset($this->items[$id]);
                 }
             }

@@ -37,8 +37,10 @@ import kotlin.coroutines.resumeWithException
 /**
  * Client for one deployment of the Notification Manager API.
  *
- * Reading is public. Writing needs [apiKey] — never put an API key in an app;
- * publish from your server instead.
+ * Public channels can be read without a key. Private channels need an [apiKey]
+ * with the `read` scope; writing needs `publish` or `manage` (or the master key).
+ * Put only read-only keys in apps and publish from your server. The key is sent
+ * with every request.
  *
  * ```kotlin
  * val client = NotificationClient("https://your-worker.workers.dev")
@@ -71,7 +73,9 @@ public class NotificationClient(
             addQueryParameter("channels", channels.joinToString(","))
             if (!since.isNullOrEmpty()) addQueryParameter("since", since)
         }
-        return wsHttp.newWebSocket(Request.Builder().url(url).header("User-Agent", "cf-notifications-kotlin/$VERSION").build(), listener)
+        val request = Request.Builder().url(url).header("User-Agent", "cf-notifications-kotlin/$VERSION")
+        if (!apiKey.isNullOrEmpty()) request.header("Authorization", "Bearer $apiKey")
+        return wsHttp.newWebSocket(request.build(), listener)
     }
 
     internal fun parseFeedMessage(text: String): Pair<String, FeedResult>? {
@@ -203,9 +207,24 @@ public class NotificationClient(
     public suspend fun listChannels(): List<Channel> =
         json.decodeFromJsonElement(ListSerializer(Channel.serializer()), request("GET", url("channels"), auth = true).getValue("data"))
 
-    public suspend fun createChannel(name: String): Channel =
+    /** Idempotent: an existing channel is returned unchanged. Without [visibility] the server default is used. */
+    public suspend fun createChannel(name: String, visibility: Visibility? = null): Channel {
+        val body = buildJsonObject {
+            put("name", JsonPrimitive(name))
+            if (visibility != null) put("visibility", JsonPrimitive(visibility.apiName))
+        }
+        return json.decodeFromJsonElement(request("POST", url("channels"), body, auth = true).getValue("data"))
+    }
+
+    /** Makes a channel public or private. Readers that lose access drop its notifications. */
+    public suspend fun setChannelVisibility(name: String, visibility: Visibility): Channel =
         json.decodeFromJsonElement(
-            request("POST", url("channels"), buildJsonObject { put("name", JsonPrimitive(name)) }, auth = true).getValue("data"),
+            request(
+                "PATCH",
+                url("channels", name),
+                buildJsonObject { put("visibility", JsonPrimitive(visibility.apiName)) },
+                auth = true,
+            ).getValue("data"),
         )
 
     /** Deletes a channel; returns how many notifications were removed. */
@@ -215,6 +234,38 @@ public class NotificationClient(
 
     public suspend fun channelStats(name: String): ChannelStats =
         json.decodeFromJsonElement(request("GET", url("channels", name, "stats"), auth = true).getValue("data"))
+
+    /** Describes the key in use: its scopes and channel patterns, or `admin = true`. */
+    public suspend fun session(): SessionInfo =
+        json.decodeFromJsonElement(request("GET", url("auth", "session"), auth = true).getValue("data"))
+
+    // ─── API keys (master API key only) ────────────────────────────────────────
+
+    /**
+     * Creates a scoped key. [channels] holds exact names, prefixes ending in `*`
+     * (e.g. `user-*`), or `*` for every channel. The token is returned only here.
+     */
+    public suspend fun createKey(
+        name: String,
+        scopes: List<Scope>,
+        channels: List<String>,
+        expiresInDays: Int? = null,
+    ): CreatedKey {
+        val body = buildJsonObject {
+            put("name", JsonPrimitive(name))
+            put("scopes", kotlinx.serialization.json.JsonArray(scopes.map { JsonPrimitive(it.apiName) }))
+            put("channels", kotlinx.serialization.json.JsonArray(channels.map { JsonPrimitive(it) }))
+            if (expiresInDays != null) put("expiresInDays", JsonPrimitive(expiresInDays))
+        }
+        return json.decodeFromJsonElement(request("POST", url("keys"), body, auth = true).getValue("data"))
+    }
+
+    public suspend fun listKeys(): List<ApiKey> =
+        json.decodeFromJsonElement(ListSerializer(ApiKey.serializer()), request("GET", url("keys"), auth = true).getValue("data"))
+
+    /** Revokes a key at once. */
+    public suspend fun revokeKey(id: String): ApiKey =
+        json.decodeFromJsonElement(request("DELETE", url("keys", id), auth = true).getValue("data"))
 
     // ─── Transport ─────────────────────────────────────────────────────────────
 
@@ -237,10 +288,8 @@ public class NotificationClient(
         val builder = Request.Builder().url(url)
             .header("Accept", "application/json")
             .header("User-Agent", "cf-notifications-kotlin/$VERSION")
-        if (auth) {
-            if (apiKey.isNullOrEmpty()) throw NotificationApiException("UNAUTHORIZED", "This method needs apiKey")
-            builder.header("Authorization", "Bearer $apiKey")
-        }
+        if (auth && apiKey.isNullOrEmpty()) throw NotificationApiException("UNAUTHORIZED", "This method needs apiKey")
+        if (!apiKey.isNullOrEmpty()) builder.header("Authorization", "Bearer $apiKey")
         if (!idempotencyKey.isNullOrEmpty()) builder.header("Idempotency-Key", idempotencyKey)
         builder.method(method, body?.toString()?.toRequestBody(JSON_MEDIA))
 
@@ -278,7 +327,7 @@ public class NotificationClient(
     }
 
     public companion object {
-        public const val VERSION: String = "2.0.0"
+        public const val VERSION: String = "2.1.0"
         private val JSON_MEDIA = "application/json".toMediaType()
         private val sharedClient: OkHttpClient by lazy { OkHttpClient() }
 

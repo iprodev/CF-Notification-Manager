@@ -39,3 +39,23 @@ admin.update_notification("my-shop", nid, title="Order shipped", url=None)   # N
 ```
 
 Errors raise `NotificationAPIError`, which has `code`, `status`, `details` and `retry_after`. A command-line client is included: `python notification_client.py --url … --channel my-shop --watch`.
+
+## Private channels and keys
+
+Public channels need no key. For private channels pass a key with only the `read` scope; it is sent with every request:
+
+```python
+reader = NotificationClient(url, api_key="nmk_…")  # read-only key
+sync = reader.sync(["team-alerts"])
+
+# With the master key (server side):
+created = admin.create_key("Billing bot", ["publish"], ["billing-*"], expires_in_days=365)
+token = created["token"]  # shown only once
+admin.create_channel("team-alerts", visibility="private")
+admin.set_channel_visibility("team-alerts", "public")
+admin.list_keys()
+admin.revoke_key(created["key"]["id"])
+reader.session()  # {"via": "key", "scopes": ["read"], ...}
+```
+
+Outside the key's scopes or channels you get `NotificationAPIError` with code `FORBIDDEN` (403); a revoked key gets `UNAUTHORIZED` (401).

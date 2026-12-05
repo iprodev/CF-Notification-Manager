@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { uiLoginEnabled } from '../config';
 import { hub, type AppEnv } from '../context';
-import { forgetSession, requireAuth } from '../lib/auth';
+import { forgetToken, resolvePrincipal } from '../lib/auth';
 import { newSessionToken, safeEqual, sha256Hex } from '../lib/crypto';
 import { ApiError, clientIp, ok, readJson, validationError } from '../lib/http';
 import { loginSchema } from '../lib/schemas';
@@ -36,9 +36,7 @@ authRoutes.post('/auth/login', async (c) => {
       'RATE_LIMITED',
       `Too many failed logins. Try again in ${result.retryAfterSeconds} seconds`,
       undefined,
-      {
-        'Retry-After': String(result.retryAfterSeconds),
-      },
+      { 'Retry-After': String(result.retryAfterSeconds) },
     );
   }
   if (result.status === 'invalid') {
@@ -51,16 +49,32 @@ authRoutes.post('/auth/login', async (c) => {
   return ok(c, { token, expiresAt: result.expiresAt });
 });
 
-authRoutes.post('/auth/logout', requireAuth, async (c) => {
-  const auth = c.get('auth');
-  if (auth.via === 'session' && auth.tokenHash) {
-    await hub(c.env).revokeSession(auth.tokenHash);
-    forgetSession(auth.tokenHash);
+authRoutes.post('/auth/logout', async (c) => {
+  const p = await resolvePrincipal(c);
+  if (!p)
+    throw new ApiError(401, 'UNAUTHORIZED', 'Authentication required', undefined, { 'WWW-Authenticate': 'Bearer' });
+  if (p.kind === 'admin' && p.via === 'session' && p.tokenHash) {
+    await hub(c.env).revokeSession(p.tokenHash);
+    forgetToken(p.tokenHash);
+    return ok(c, { loggedOut: true });
   }
-  return ok(c, { loggedOut: auth.via === 'session' });
+  return ok(c, { loggedOut: false });
 });
 
-authRoutes.get('/auth/session', requireAuth, (c) => {
-  const auth = c.get('auth');
-  return ok(c, { via: auth.via, expiresAt: auth.expiresAt });
+/** Describes the credentials sent: who they are and what they may do. */
+authRoutes.get('/auth/session', async (c) => {
+  // Any valid token may call this, whatever its scopes.
+  const p = await resolvePrincipal(c);
+  if (!p)
+    throw new ApiError(401, 'UNAUTHORIZED', 'Authentication required', undefined, { 'WWW-Authenticate': 'Bearer' });
+  if (p.kind === 'admin') return ok(c, { via: p.via, admin: true, expiresAt: p.expiresAt });
+  return ok(c, {
+    via: 'key',
+    admin: false,
+    keyId: p.keyId,
+    name: p.name,
+    scopes: p.scopes,
+    channels: p.channels,
+    expiresAt: p.expiresAt,
+  });
 });

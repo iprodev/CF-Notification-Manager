@@ -139,5 +139,48 @@ void main() {
       final first = await reader.sync([ch]).watch().first;
       expect(first.notifications.single.title, 'Watched');
     });
+
+    test('private channels and scoped keys', () async {
+      final prefix = uniq();
+      final ch = '$prefix-a';
+      final created = await admin.createChannel(ch, visibility: ChannelVisibility.private);
+      expect(created.visibility, ChannelVisibility.private);
+      await admin.notify(channel: ch, title: 'Secret', body: 'x', format: 'text');
+
+      final anon = reader.sync([ch]);
+      var r = await anon.sync();
+      expect(r.notifications, isEmpty);
+      expect(r.missing, [ch]);
+
+      final key = await admin.createKey(name: 'dart e2e', scopes: [KeyScope.read], channels: ['$prefix-*']);
+      expect(key.token, startsWith('nmk_'));
+      final keyed = NotificationClient(base!, apiKey: key.token);
+      expect((await keyed.session())['scopes'], ['read']);
+      final sync = keyed.sync([ch]);
+      expect((await sync.sync()).notifications.map((n) => n.title), ['Secret']);
+      await expectLater(
+          keyed.notify(channel: ch, title: 't', body: 'b'),
+          throwsA(isA<NotificationApiException>()
+              .having((e) => e.code, 'code', 'FORBIDDEN')
+              .having((e) => e.status, 'status', 403)));
+
+      // Live over WebSocket with the key in the query string; revoking the key closes it.
+      final live = StreamIterator(keyed.sync([ch]).live());
+      expect(await live.moveNext(), isTrue);
+      expect(live.current.notifications.map((n) => n.title), ['Secret']);
+
+      await admin.setChannelVisibility(ch, ChannelVisibility.public);
+      expect((await anon.sync()).notifications, hasLength(1));
+      await admin.setChannelVisibility(ch, ChannelVisibility.private);
+      r = await anon.sync();
+      expect(r.notifications, isEmpty);
+      expect(r.removed, hasLength(1));
+
+      expect((await admin.listKeys()).any((k) => k.id == key.key.id), isTrue);
+      expect((await admin.revokeKey(key.key.id)).isRevoked, isTrue);
+      await expectLater(
+          live.moveNext(), throwsA(isA<NotificationApiException>().having((e) => e.code, 'code', 'UNAUTHORIZED')));
+      await expectLater(sync.sync(), throwsA(isA<NotificationApiException>().having((e) => e.status, 'status', 401)));
+    });
   }, skip: base == null ? 'NM_BASE_URL not set' : false);
 }

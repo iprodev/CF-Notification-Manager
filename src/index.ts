@@ -8,29 +8,44 @@ import { FixedWindowLimiter } from './lib/limiter';
 import { authRoutes } from './routes/auth';
 import { channelRoutes } from './routes/channels';
 import { notificationRoutes } from './routes/notifications';
+import { keyRoutes } from './routes/keys';
 import { notifyRoutes } from './routes/notify';
+import type { Scope } from './types';
 
 export { NotificationHub } from './hub';
 
-/** Every API route. Used for 405 responses and checked against docs/openapi.mjs in tests. */
-export const ROUTES: ReadonlyArray<{ method: string; path: string; auth: boolean }> = [
-  { method: 'GET', path: '/health', auth: false },
-  { method: 'POST', path: '/auth/login', auth: false },
-  { method: 'POST', path: '/auth/logout', auth: true },
-  { method: 'GET', path: '/auth/session', auth: true },
-  { method: 'GET', path: '/channels', auth: true },
-  { method: 'POST', path: '/channels', auth: true },
-  { method: 'GET', path: '/channels/:channel/stats', auth: true },
-  { method: 'DELETE', path: '/channels/:channel', auth: true },
-  { method: 'POST', path: '/notify', auth: true },
-  { method: 'POST', path: '/broadcast', auth: true },
-  { method: 'GET', path: '/feed', auth: false },
-  { method: 'GET', path: '/ws', auth: false },
-  { method: 'GET', path: '/notifications/:channel', auth: false },
-  { method: 'DELETE', path: '/notifications/:channel', auth: true },
-  { method: 'GET', path: '/notifications/:channel/:id', auth: false },
-  { method: 'PATCH', path: '/notifications/:channel/:id', auth: true },
-  { method: 'DELETE', path: '/notifications/:channel/:id', auth: true },
+/**
+ * Every API route and the credentials it needs. Used for 405 responses and
+ * checked against docs/openapi.mjs in tests.
+ * - none: no token
+ * - optional: public channels need no token; private channels need a token with read access
+ * - any: any valid token
+ * - read / publish / manage: a scoped key with that scope (the master key and sessions have all)
+ * - admin: only the master API key or a panel session
+ */
+export type RouteAuth = 'none' | 'optional' | 'any' | Scope | 'admin';
+export const ROUTES: ReadonlyArray<{ method: string; path: string; auth: RouteAuth }> = [
+  { method: 'GET', path: '/health', auth: 'none' },
+  { method: 'POST', path: '/auth/login', auth: 'none' },
+  { method: 'POST', path: '/auth/logout', auth: 'any' },
+  { method: 'GET', path: '/auth/session', auth: 'any' },
+  { method: 'GET', path: '/keys', auth: 'admin' },
+  { method: 'POST', path: '/keys', auth: 'admin' },
+  { method: 'DELETE', path: '/keys/:id', auth: 'admin' },
+  { method: 'GET', path: '/channels', auth: 'manage' },
+  { method: 'POST', path: '/channels', auth: 'manage' },
+  { method: 'GET', path: '/channels/:channel/stats', auth: 'manage' },
+  { method: 'PATCH', path: '/channels/:channel', auth: 'manage' },
+  { method: 'DELETE', path: '/channels/:channel', auth: 'manage' },
+  { method: 'POST', path: '/notify', auth: 'publish' },
+  { method: 'POST', path: '/broadcast', auth: 'publish' },
+  { method: 'GET', path: '/feed', auth: 'optional' },
+  { method: 'GET', path: '/ws', auth: 'optional' },
+  { method: 'GET', path: '/notifications/:channel', auth: 'optional' },
+  { method: 'DELETE', path: '/notifications/:channel', auth: 'manage' },
+  { method: 'GET', path: '/notifications/:channel/:id', auth: 'optional' },
+  { method: 'PATCH', path: '/notifications/:channel/:id', auth: 'publish' },
+  { method: 'DELETE', path: '/notifications/:channel/:id', auth: 'publish' },
 ];
 
 const PUBLIC_READ = /^\/(feed|ws|health|notifications\/[^/]+(\/[^/]+)?)\/?$/;
@@ -90,6 +105,7 @@ app.use('*', async (c, next) => {
 app.get('/health', (c) => ok(c, { status: 'ok', version: VERSION }));
 
 app.route('/', authRoutes);
+app.route('/', keyRoutes);
 app.route('/', channelRoutes);
 app.route('/', notifyRoutes);
 app.route('/', notificationRoutes);
