@@ -227,8 +227,16 @@ pub struct Channel {
 /// Content shared by `notify` and `broadcast`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Content {
+    /// Empty when a template supplies it.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub body: String,
+    /// Name of a stored template to fill in with `vars`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vars: Option<Map<String, Value>>,
     /// `"html"` (default) or `"text"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
@@ -246,6 +254,15 @@ pub struct Content {
 impl Content {
     pub fn new(title: impl Into<String>, body: impl Into<String>) -> Self {
         Self { title: title.into(), body: body.into(), ..Default::default() }
+    }
+    /// Content from a stored template; add values with [`var`](Self::var).
+    pub fn template(name: impl Into<String>) -> Self {
+        Self { template: Some(name.into()), ..Default::default() }
+    }
+    /// A value for a `{{placeholder}}`.
+    pub fn var(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.vars.get_or_insert_with(Map::new).insert(name.into(), value.into());
+        self
     }
     /// Plain-text body (escaped, newlines kept).
     pub fn text(mut self) -> Self {
@@ -268,6 +285,96 @@ impl Content {
         self.ttl = Some(seconds);
         self
     }
+}
+
+/// When a scheduled notification repeats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repeat {
+    /// `hour`, `day`, `week` or `month`.
+    pub every: String,
+    #[serde(default = "one")]
+    pub interval: u32,
+    /// IANA time zone, for example `Europe/Stockholm`.
+    #[serde(default = "utc")]
+    pub timezone: String,
+    /// Total number of sends, the first one included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    /// Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn utc() -> String {
+    "UTC".into()
+}
+
+impl Repeat {
+    pub fn every(unit: impl Into<String>) -> Self {
+        Self { every: unit.into(), interval: 1, timezone: utc(), count: None, until: None }
+    }
+    pub fn timezone(mut self, tz: impl Into<String>) -> Self {
+        self.timezone = tz.into();
+        self
+    }
+    pub fn count(mut self, n: u32) -> Self {
+        self.count = Some(n);
+        self
+    }
+}
+
+/// Where a scheduled notification goes.
+#[derive(Debug, Clone)]
+pub enum ScheduleTarget {
+    Channel(String),
+    Channels(Vec<String>),
+    /// Every channel the caller may publish to, resolved at each send.
+    All,
+}
+
+/// A pending scheduled notification.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scheduled {
+    pub id: String,
+    /// `None` when it goes to every channel.
+    pub channels: Option<Vec<String>>,
+    pub title: String,
+    #[serde(default)]
+    pub body_text: String,
+    #[serde(rename = "type", default)]
+    pub kind: NotificationType,
+    pub send_at: i64,
+    pub repeat: Option<Repeat>,
+    #[serde(default)]
+    pub sent_count: u64,
+    #[serde(default)]
+    pub created_by: String,
+}
+
+/// A stored template.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Template {
+    pub name: String,
+    pub description: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub format: String,
+    #[serde(rename = "type")]
+    pub kind: NotificationType,
+    pub url: Option<String>,
+    pub variables: Vec<TemplateVariable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TemplateVariable {
+    pub name: String,
+    pub required: bool,
 }
 
 /// Where `broadcast` sends to.
@@ -578,6 +685,75 @@ impl NotificationClient {
     pub async fn channel_stats(&self, name: &str) -> Result<ChannelStats, Error> {
         let res = self.request(reqwest::Method::GET, &["channels", name, "stats"], &[], None, true, None).await?;
         parse(&res["data"])
+    }
+
+    /// Sends `content` at `send_at` (Unix ms), once or with `repeat`.
+    pub async fn schedule(
+        &self,
+        target: ScheduleTarget,
+        content: Content,
+        send_at: i64,
+        repeat: Option<Repeat>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Scheduled, Error> {
+        let mut body = serde_json::to_value(&content).map_err(|e| Error::new("PARSE_ERROR", e.to_string()))?;
+        match target {
+            ScheduleTarget::Channel(c) => body["channel"] = json!(c),
+            ScheduleTarget::Channels(list) => body["channels"] = json!(list),
+            ScheduleTarget::All => body["all"] = json!(true),
+        }
+        body["sendAt"] = json!(send_at);
+        if let Some(r) = repeat {
+            body["repeat"] = serde_json::to_value(r).map_err(|e| Error::new("PARSE_ERROR", e.to_string()))?;
+        }
+        let res = self.request(reqwest::Method::POST, &["scheduled"], &[], Some(body), true, idempotency_key).await?;
+        parse(&res["data"])
+    }
+
+    /// Pending scheduled notifications, next first.
+    pub async fn list_scheduled(&self) -> Result<Vec<Scheduled>, Error> {
+        let res = self.request(reqwest::Method::GET, &["scheduled"], &[], None, true, None).await?;
+        parse(&res["data"])
+    }
+
+    pub async fn get_scheduled(&self, id: &str) -> Result<Scheduled, Error> {
+        let res = self.request(reqwest::Method::GET, &["scheduled", id], &[], None, true, None).await?;
+        parse(&res["data"])
+    }
+
+    /// Cancels a scheduled notification and its repeats.
+    pub async fn cancel_scheduled(&self, id: &str) -> Result<(), Error> {
+        self.request(reqwest::Method::DELETE, &["scheduled", id], &[], None, true, None).await?;
+        Ok(())
+    }
+
+    /// Creates or replaces a template (`{{name}}` or `{{name|fallback}}` in title, body and url).
+    /// `extra` may hold description, format, type, url, data and ttl.
+    pub async fn put_template(
+        &self,
+        name: &str,
+        title: &str,
+        body: &str,
+        extra: Option<Value>,
+    ) -> Result<Template, Error> {
+        let mut payload = json!({ "title": title, "body": body });
+        if let Some(Value::Object(fields)) = extra {
+            for (k, v) in fields {
+                payload[k] = v;
+            }
+        }
+        let res = self.request(reqwest::Method::PUT, &["templates", name], &[], Some(payload), true, None).await?;
+        parse(&res["data"])
+    }
+
+    pub async fn list_templates(&self) -> Result<Vec<Template>, Error> {
+        let res = self.request(reqwest::Method::GET, &["templates"], &[], None, true, None).await?;
+        parse(&res["data"])
+    }
+
+    pub async fn delete_template(&self, name: &str) -> Result<(), Error> {
+        self.request(reqwest::Method::DELETE, &["templates", name], &[], None, true, None).await?;
+        Ok(())
     }
 
     /// Describes the key in use: its scopes and channel patterns, or `admin`.

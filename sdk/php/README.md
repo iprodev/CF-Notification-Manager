@@ -48,3 +48,17 @@ $reader->session(); // ['via' => 'key', 'scopes' => ['read'], ...]
 ```
 
 Outside the key's scopes or channels you get an `ApiException` with `errorCode` `FORBIDDEN` (403).
+
+## Templates and scheduling
+
+```php
+$admin->putTemplate('order-shipped', ['title' => 'Order {{orderId}} shipped', 'body' => 'Hi {{name|there}}', 'format' => 'text']);
+$admin->notify(['channel' => 'my-shop', 'template' => 'order-shipped', 'vars' => ['orderId' => 1042]]);
+
+$s = $admin->schedule([
+    'channel' => 'team', 'title' => 'Stand-up', 'body' => 'In 10 minutes',
+    'sendAt'  => new DateTimeImmutable('2026-12-07 09:20', new DateTimeZone('Europe/Stockholm')),
+    'repeat'  => ['every' => 'day', 'timezone' => 'Europe/Stockholm', 'count' => 30],
+]);
+$admin->cancelScheduled($s['id']);
+```

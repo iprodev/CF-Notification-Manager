@@ -1,5 +1,8 @@
 import { DurableObject } from 'cloudflare:workers';
+import { MAX_SCHEDULED, SCHEDULED_SCHEMA, nextOccurrence, type Repeat } from './schedule';
+import { MAX_TEMPLATES, TEMPLATES_SCHEMA, templateVariables, type Template, type TemplateInput } from './templates';
 import {
+  DEVICE_SCHEMA,
   PUSH_SCHEMA,
   PushService,
   type PushStats,
@@ -8,6 +11,7 @@ import {
   type WebPushSubscribeResult,
 } from './push/service';
 import {
+  channelMatches,
   principalCanRead,
   type ApiKeyInfo,
   type Principal,
@@ -17,6 +21,9 @@ import {
   type Visibility,
 } from './types';
 import type {
+  ScheduleRequest,
+  ScheduleResult,
+  ScheduledInfo,
   ChannelWithStats,
   JsonObject,
   ClearReason,
@@ -25,6 +32,7 @@ import type {
   ListResult,
   LoginResult,
   Notification,
+  NotificationContent,
   NotificationPatch,
   NotificationType,
   PublishRequest,
@@ -161,6 +169,8 @@ const MIGRATIONS: string[] = [
    );`,
   // v3: push delivery (Web Push and Telegram)
   PUSH_SCHEMA,
+  // v4: FCM devices, templates, scheduled notifications
+  DEVICE_SCHEMA + TEMPLATES_SCHEMA + SCHEDULED_SCHEMA,
 ];
 
 const KEY_TOUCH_INTERVAL_MS = 60 * 60_000;
@@ -265,6 +275,61 @@ function toChannel(r: ChannelRow): ChannelWithStats {
     lastActivityAt: r.last_activity_at,
     stats: { total: r.n_info + r.n_success + r.n_warning + r.n_error, byType },
   };
+}
+
+interface ScheduledRow extends Row {
+  id: string;
+  channels: string | null;
+  content: string;
+  ttl_seconds: number;
+  max_per_channel: number;
+  send_at: number;
+  anchor: number;
+  repeat: string | null;
+  occurrence: number;
+  sent_count: number;
+  last_sent_at: number | null;
+  created_at: number;
+  created_by: string;
+}
+
+function toScheduled(r: ScheduledRow): ScheduledInfo {
+  const content = JSON.parse(r.content) as NotificationContent;
+  return {
+    id: r.id,
+    channels: r.channels ? (JSON.parse(r.channels) as string[]) : null,
+    ...content,
+    ttl: r.ttl_seconds,
+    sendAt: r.send_at,
+    repeat: r.repeat ? (JSON.parse(r.repeat) as Repeat) : null,
+    sentCount: r.sent_count,
+    lastSentAt: r.last_sent_at,
+    createdAt: r.created_at,
+    createdBy: r.created_by,
+  };
+}
+
+function toTemplate(r: Row): Template {
+  const t = {
+    name: r.name as string,
+    description: (r.description as string | null) ?? null,
+    title: r.title as string,
+    body: r.body as string,
+    format: (r.format === 'text' ? 'text' : 'html') as 'html' | 'text',
+    type: r.type as NotificationType,
+    url: (r.url as string | null) ?? null,
+    data: r.data ? (JSON.parse(r.data as string) as JsonObject) : null,
+    ttl: (r.ttl as number | null) ?? null,
+    createdAt: r.created_at as number,
+    updatedAt: r.updated_at as number,
+  };
+  return { ...t, variables: templateVariables(t.title, t.body, t.url) };
+}
+
+function base64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function placeholders(n: number): string {
@@ -438,6 +503,9 @@ export class NotificationHub extends DurableObject<Env> {
     // Push deliveries run as soon as they are due, in batches.
     const pushDue = this.push.nextDueAt(now);
     if (pushDue !== null) when = Math.min(when ?? Infinity, Math.max(pushDue, now + pushDelayMs));
+    // Scheduled notifications run on time.
+    const scheduledDue = this.first<{ t: number | null }>('SELECT MIN(send_at) AS t FROM scheduled')?.t ?? null;
+    if (scheduledDue !== null) when = Math.min(when ?? Infinity, Math.max(scheduledDue, now));
     if (when === null) return;
 
     const current = await this.ctx.storage.getAlarm();
@@ -1141,6 +1209,193 @@ export class NotificationHub extends DurableObject<Env> {
     }
   }
 
+  // ─── Templates ──────────────────────────────────────────────────────────────
+
+  async putTemplate(
+    name: string,
+    input: TemplateInput,
+  ): Promise<{ ok: true; template: Template; created: boolean } | { ok: false; code: 'LIMIT' }> {
+    const now = Date.now();
+    const exists = this.first('SELECT 1 AS x FROM templates WHERE name = ?', name) !== null;
+    if (!exists && (this.first<{ n: number }>('SELECT COUNT(*) AS n FROM templates')?.n ?? 0) >= MAX_TEMPLATES) {
+      return { ok: false, code: 'LIMIT' };
+    }
+    this.sql.exec(
+      `INSERT INTO templates (name, description, title, body, format, type, url, data, ttl, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (name) DO UPDATE SET description = excluded.description, title = excluded.title,
+         body = excluded.body, format = excluded.format, type = excluded.type, url = excluded.url,
+         data = excluded.data, ttl = excluded.ttl, updated_at = excluded.updated_at`,
+      name,
+      input.description ?? null,
+      input.title,
+      input.body,
+      input.format,
+      input.type,
+      input.url ?? null,
+      input.data ? JSON.stringify(input.data) : null,
+      input.ttl ?? null,
+      now,
+      now,
+    );
+    return { ok: true, template: (await this.getTemplate(name))!, created: !exists };
+  }
+
+  async getTemplate(name: string): Promise<Template | null> {
+    const r = this.first<Row>('SELECT * FROM templates WHERE name = ?', name);
+    return r ? toTemplate(r) : null;
+  }
+
+  async listTemplates(): Promise<Template[]> {
+    return this.all<Row>('SELECT * FROM templates ORDER BY name').map(toTemplate);
+  }
+
+  async deleteTemplate(name: string): Promise<boolean> {
+    const had = this.first('SELECT 1 AS x FROM templates WHERE name = ?', name) !== null;
+    this.sql.exec('DELETE FROM templates WHERE name = ?', name);
+    return had;
+  }
+
+  // ─── Scheduled notifications ────────────────────────────────────────────────
+
+  async schedule(req: ScheduleRequest): Promise<ScheduleResult> {
+    const now = Date.now();
+    const result = this.ctx.storage.transactionSync((): ScheduleResult => {
+      if (req.idempotency) {
+        const prior = this.first<{ fingerprint: string; response: string; created_at: number }>(
+          'SELECT fingerprint, response, created_at FROM idempotency WHERE key = ?',
+          req.idempotency.key,
+        );
+        if (prior && now - prior.created_at < IDEMPOTENCY_TTL_MS) {
+          if (prior.fingerprint !== req.idempotency.fingerprint) return { ok: false, code: 'IDEMPOTENCY_CONFLICT' };
+          const id = (JSON.parse(prior.response) as { id: string }).id;
+          const existing = this.scheduledRow(id);
+          return {
+            ok: true,
+            scheduled: existing ? toScheduled(existing) : (JSON.parse(prior.response) as ScheduledInfo),
+            replayed: true,
+          };
+        }
+      }
+      if ((this.first<{ n: number }>('SELECT COUNT(*) AS n FROM scheduled')?.n ?? 0) >= MAX_SCHEDULED) {
+        return { ok: false, code: 'LIMIT' };
+      }
+      const id = `sch_${base64Url(crypto.getRandomValues(new Uint8Array(9)))}`;
+      this.sql.exec(
+        `INSERT INTO scheduled (id, channels, content, ttl_seconds, max_per_channel, send_at, anchor, repeat, created_at, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        req.channels ? JSON.stringify(req.channels) : null,
+        JSON.stringify(req.content),
+        req.ttlSeconds,
+        req.maxPerChannel,
+        req.sendAt,
+        req.sendAt,
+        req.repeat ? JSON.stringify(req.repeat) : null,
+        now,
+        req.createdBy,
+      );
+      const scheduled = toScheduled(this.scheduledRow(id)!);
+      if (req.idempotency) {
+        this.sql.exec(
+          `INSERT INTO idempotency (key, fingerprint, response, created_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT (key) DO UPDATE SET fingerprint = excluded.fingerprint,
+             response = excluded.response, created_at = excluded.created_at`,
+          req.idempotency.key,
+          req.idempotency.fingerprint,
+          JSON.stringify(scheduled),
+          now,
+        );
+      }
+      return { ok: true, scheduled, replayed: false };
+    });
+    if (result.ok && !result.replayed) await this.scheduleAlarm();
+    return result;
+  }
+
+  async listScheduled(): Promise<ScheduledInfo[]> {
+    return this.all<ScheduledRow>('SELECT * FROM scheduled ORDER BY send_at, id').map(toScheduled);
+  }
+
+  async getScheduled(id: string): Promise<ScheduledInfo | null> {
+    const row = this.scheduledRow(id);
+    return row ? toScheduled(row) : null;
+  }
+
+  async cancelScheduled(id: string): Promise<boolean> {
+    const had = this.scheduledRow(id) !== null;
+    this.sql.exec('DELETE FROM scheduled WHERE id = ?', id);
+    return had;
+  }
+
+  private scheduledRow(id: string): ScheduledRow | null {
+    return this.first<ScheduledRow>('SELECT * FROM scheduled WHERE id = ?', id);
+  }
+
+  /**
+   * Publishes due scheduled notifications. The creator's key is checked again at every send:
+   * a revoked or expired key cancels its schedules, and channels it may no longer publish to are skipped.
+   */
+  private async fireScheduled(now: number): Promise<void> {
+    const due = this.all<ScheduledRow>('SELECT * FROM scheduled WHERE send_at <= ? ORDER BY send_at LIMIT 20', now);
+    for (const row of due) {
+      let creator: Principal | null = { kind: 'admin', via: 'api_key', expiresAt: null };
+      if (row.created_by !== 'admin') {
+        const key = this.first<KeyRow>(
+          `SELECT * FROM api_keys WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+          row.created_by,
+          now,
+        );
+        const info = key ? toKeyInfo(key) : null;
+        creator = info?.scopes.includes('publish')
+          ? {
+              kind: 'key',
+              keyId: info.id,
+              name: info.name,
+              scopes: info.scopes,
+              channels: info.channels,
+              expiresAt: info.expiresAt,
+              tokenHash: '',
+            }
+          : null;
+      }
+      if (!creator) {
+        this.sql.exec('DELETE FROM scheduled WHERE id = ?', row.id);
+        continue;
+      }
+
+      const listed: string[] = row.channels
+        ? (JSON.parse(row.channels) as string[])
+        : this.all<{ name: string }>('SELECT name FROM channels ORDER BY name').map((r) => r.name);
+      const channels = creator.kind === 'key' ? listed.filter((ch) => channelMatches(ch, creator.channels)) : listed;
+
+      // Move the schedule on before publishing, so a failure can never send twice.
+      const repeat = row.repeat ? (JSON.parse(row.repeat) as Repeat) : null;
+      const sent = row.sent_count + 1;
+      const next = nextOccurrence(row.anchor, repeat, row.occurrence, sent, now);
+      if (next) {
+        this.sql.exec(
+          'UPDATE scheduled SET send_at = ?, occurrence = ?, sent_count = ?, last_sent_at = ? WHERE id = ?',
+          next.at,
+          next.index,
+          sent,
+          now,
+          row.id,
+        );
+      } else {
+        this.sql.exec('DELETE FROM scheduled WHERE id = ?', row.id);
+      }
+      if (channels.length > 0) {
+        await this.publish({
+          channels: channels.slice(0, 50),
+          content: JSON.parse(row.content) as NotificationContent,
+          ttlSeconds: row.ttl_seconds,
+          maxPerChannel: row.max_per_channel,
+        });
+      }
+    }
+  }
+
   // ─── Push ───────────────────────────────────────────────────────────────────
 
   /** VAPID public key for browsers (created on first use). */
@@ -1157,6 +1412,15 @@ export class NotificationHub extends DurableObject<Env> {
 
   async unsubscribeWebPush(endpoint: string): Promise<boolean> {
     return this.push.unsubscribeWebPush(endpoint);
+  }
+
+  /** Registers a native app (FCM token) for channels. */
+  async subscribeDevice(input: WebPushSubscribeInput): Promise<WebPushSubscribeResult> {
+    return this.push.subscribeWebPush({ ...input, kind: 'fcm', p256dh: '', auth: '' }, Date.now());
+  }
+
+  async unsubscribeDevice(token: string): Promise<boolean> {
+    return this.push.unsubscribeWebPush(token);
   }
 
   async pushStats(): Promise<PushStats> {
@@ -1203,6 +1467,11 @@ export class NotificationHub extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     const now = Date.now();
+    try {
+      await this.fireScheduled(now);
+    } catch (err) {
+      console.error('scheduled notifications failed', err);
+    }
     try {
       await this.push.deliver(now);
     } catch (err) {

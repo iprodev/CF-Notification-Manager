@@ -99,8 +99,10 @@ public data class Notification(
 @Serializable
 public data class NotifyInput(
     val channel: String,
-    val title: String,
-    val body: String,
+    /** Required unless [template] is set. */
+    val title: String? = null,
+    /** Required unless [template] is set. */
+    val body: String? = null,
     /** "html" (default) or "text". */
     val format: String? = null,
     val type: NotificationType? = null,
@@ -108,13 +110,16 @@ public data class NotifyInput(
     val data: JsonObject? = null,
     /** Lifetime in seconds, at least 60. */
     val ttl: Int? = null,
+    /** Name of a stored template to fill in with [vars]. */
+    val template: String? = null,
+    val vars: Map<String, String>? = null,
 )
 
 /** Input for [NotificationClient.broadcast]: set [channels] or [all]. */
 @Serializable
 public data class BroadcastInput(
-    val title: String,
-    val body: String,
+    val title: String? = null,
+    val body: String? = null,
     val channels: List<String>? = null,
     val all: Boolean? = null,
     val format: String? = null,
@@ -122,7 +127,108 @@ public data class BroadcastInput(
     val url: String? = null,
     val data: JsonObject? = null,
     val ttl: Int? = null,
+    val template: String? = null,
+    val vars: Map<String, String>? = null,
 )
+
+/** When a scheduled notification repeats. */
+@Serializable
+public data class Repeat(
+    /** "hour", "day", "week" or "month". */
+    val every: String,
+    val interval: Int = 1,
+    /** IANA time zone, for example "Europe/Stockholm". */
+    val timezone: String = "UTC",
+    /** Total number of sends, the first one included. */
+    val count: Int? = null,
+    /** Unix milliseconds. */
+    val until: Long? = null,
+)
+
+/** Input for [NotificationClient.schedule]: set exactly one of [channel], [channels] or [all]. */
+@Serializable
+public data class ScheduleInput(
+    /** Unix milliseconds. */
+    val sendAt: Long,
+    val channel: String? = null,
+    val channels: List<String>? = null,
+    val all: Boolean? = null,
+    val title: String? = null,
+    val body: String? = null,
+    val format: String? = null,
+    val type: NotificationType? = null,
+    val url: String? = null,
+    val data: JsonObject? = null,
+    val ttl: Int? = null,
+    val template: String? = null,
+    val vars: Map<String, String>? = null,
+    val repeat: Repeat? = null,
+)
+
+/** A pending scheduled notification. */
+@Serializable
+public data class Scheduled(
+    val id: String,
+    /** Null when it goes to every channel. */
+    val channels: List<String>? = null,
+    val title: String,
+    val body: String = "",
+    val bodyText: String = "",
+    val type: NotificationType = NotificationType.INFO,
+    val url: String? = null,
+    val ttl: Int = 0,
+    val sendAt: Long,
+    val repeat: Repeat? = null,
+    val sentCount: Int = 0,
+    val lastSentAt: Long? = null,
+    val createdAt: Long = 0,
+    val createdBy: String = "",
+)
+
+/** A template variable and whether every use of it has a fallback. */
+@Serializable
+public data class TemplateVariable(val name: String, val required: Boolean)
+
+/** A stored template. */
+@Serializable
+public data class Template(
+    val name: String,
+    val description: String? = null,
+    val title: String,
+    val body: String,
+    val format: String = "html",
+    val type: NotificationType = NotificationType.INFO,
+    val url: String? = null,
+    val data: JsonObject? = null,
+    val ttl: Int? = null,
+    val variables: List<TemplateVariable> = emptyList(),
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+)
+
+/** Input for [NotificationClient.putTemplate]. Use {{name}} or {{name|fallback}} in title, body and url. */
+@Serializable
+public data class TemplateInput(
+    val title: String,
+    val body: String,
+    val description: String? = null,
+    val format: String? = null,
+    val type: NotificationType? = null,
+    val url: String? = null,
+    val data: JsonObject? = null,
+    val ttl: Int? = null,
+)
+
+/** Platform of a native app registered for FCM. */
+@Serializable
+public enum class DevicePlatform {
+    @SerialName("android") ANDROID,
+    @SerialName("ios") IOS,
+    @SerialName("web") WEB,
+}
+
+/** Result of [NotificationClient.registerDevice]. */
+public data class DeviceRegistration(val id: String, val channels: List<String>, val missing: List<String>)
 
 /** Fields to change in [NotificationClient.updateNotification]; null means unchanged. */
 public data class NotificationPatch(

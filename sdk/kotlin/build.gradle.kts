@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "io.github.iprodev"
-version = "2.1.0"
+version = "2.3.0"
 
 repositories {
     mavenCentral()

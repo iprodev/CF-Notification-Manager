@@ -18,11 +18,16 @@ if curl -fs --noproxy '*' "$NM_BASE_URL/health" >/dev/null 2>&1; then
   echo "Port $PORT is already in use; stop that server or set PORT."; exit 1
 fi
 
+# A throwaway Firebase service account, so device registration (FCM) can be tested.
+FCM_PEM=$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)
+FCM_JSON=$(FCM_PEM="$FCM_PEM" node -e 'console.log(JSON.stringify({type:"service_account",project_id:"e2e-project",client_email:"e2e@e2e-project.iam.gserviceaccount.com",private_key:process.env.FCM_PEM}))')
+
 # setsid puts wrangler and its workerd children in their own process group,
 # so cleanup can stop all of them.
 setsid npx wrangler dev --port "$PORT" --ip 127.0.0.1 --persist-to "$STATE" \
   --var "UI_PASSWORD:e2e-password-123" --var "API_KEY:$NM_API_KEY" \
   --var "PUBLIC_RATE_LIMIT_PER_MINUTE:100000" --var "MIN_POLL_INTERVAL_SECONDS:5" \
+  --var "FCM_SERVICE_ACCOUNT:$FCM_JSON" \
   >"$STATE/wrangler.log" 2>&1 &
 PID=$!
 cleanup() {

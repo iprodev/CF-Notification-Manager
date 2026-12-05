@@ -38,18 +38,109 @@ const content = {
   ttl: ttl.optional(),
 };
 
-export const notifySchema = z.strictObject({ channel: channelName, ...content });
+export const templateName = channelName;
+export const VAR_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+/** Content that may come from a template: title and body become optional. */
+const templatedContent = {
+  title: content.title.optional(),
+  body: content.body.optional(),
+  format: z.enum(['html', 'text']).optional(),
+  type: notificationType.optional(),
+  url: linkUrl.optional(),
+  data: dataObject.optional(),
+  ttl: ttl.optional(),
+  template: templateName.optional(),
+  vars: z
+    .record(
+      z.string().regex(VAR_NAME_REGEX, 'variable names use letters, digits and _'),
+      z.union([z.string().max(2000), z.number(), z.boolean()]),
+    )
+    .refine((v) => Object.keys(v).length <= 50, { message: 'at most 50 variables' })
+    .optional(),
+};
+
+export type ContentFields = {
+  title?: string;
+  body?: string;
+  format?: 'html' | 'text';
+  type?: (typeof NOTIFICATION_TYPES)[number];
+  url?: string;
+  data?: Record<string, unknown>;
+  ttl?: number;
+  template?: string;
+  vars?: Record<string, string | number | boolean>;
+};
+
+const titleAndBody = (v: ContentFields, ctx: z.RefinementCtx) => {
+  if (v.template) return;
+  if (v.title === undefined)
+    ctx.addIssue({ code: 'custom', path: ['title'], message: 'required unless "template" is given' });
+  if (v.body === undefined)
+    ctx.addIssue({ code: 'custom', path: ['body'], message: 'required unless "template" is given' });
+};
+
+const oneTarget = (v: { channel?: string; channels?: string[]; all?: true }, ctx: z.RefinementCtx) => {
+  const given = [v.channel !== undefined, v.channels !== undefined, v.all === true].filter(Boolean).length;
+  if (given !== 1) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['channels'],
+      message: 'provide exactly one of "channel", "channels" (1-50 names) or "all": true',
+    });
+  }
+};
+
+export const notifySchema = z.strictObject({ channel: channelName, ...templatedContent }).superRefine(titleAndBody);
 
 export const broadcastSchema = z
   .strictObject({
     channels: z.array(channelName).min(1).max(MAX_BROADCAST_CHANNELS).optional(),
     all: z.literal(true).optional(),
-    ...content,
+    ...templatedContent,
   })
   .refine((v) => (v.channels !== undefined) !== (v.all === true), {
     message: 'provide either "channels" (1-50 names) or "all": true, not both',
     path: ['channels'],
-  });
+  })
+  .superRefine(titleAndBody);
+
+const sendAt = z.union([z.number().int().min(0), z.iso.datetime({ offset: true }).transform((s) => Date.parse(s))]);
+
+export const repeatSchema = z.strictObject({
+  every: z.enum(['hour', 'day', 'week', 'month']),
+  interval: z.number().int().min(1).max(1000).default(1),
+  timezone: z.string().max(64).default('UTC'),
+  count: z.number().int().min(1).max(100_000).optional(),
+  until: sendAt.optional(),
+});
+
+export const scheduleSchema = z
+  .strictObject({
+    channel: channelName.optional(),
+    channels: z.array(channelName).min(1).max(MAX_BROADCAST_CHANNELS).optional(),
+    all: z.literal(true).optional(),
+    ...templatedContent,
+    sendAt,
+    repeat: repeatSchema.optional(),
+  })
+  .superRefine(oneTarget)
+  .superRefine(titleAndBody);
+
+export const templateSchema = z.strictObject({
+  description: z.string().max(500).optional(),
+  title: z.string().trim().min(1).max(MAX_TITLE),
+  body: z.string().min(1).max(MAX_BODY),
+  format: z.enum(['html', 'text']).default('html'),
+  type: notificationType.default('info'),
+  url: z
+    .string()
+    .max(MAX_URL)
+    .regex(/^https?:\/\//, 'must start with http:// or https:// (placeholders are allowed after that)')
+    .optional(),
+  data: dataObject.optional(),
+  ttl: ttl.optional(),
+});
 
 export const patchSchema = z
   .strictObject({

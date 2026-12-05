@@ -239,6 +239,74 @@ public class NotificationClient(
     public suspend fun session(): SessionInfo =
         json.decodeFromJsonElement(request("GET", url("auth", "session"), auth = true).getValue("data"))
 
+    // ─── Scheduled notifications ───────────────────────────────────────────────
+
+    /** Sends later, once or repeatedly (see [ScheduleInput] and [Repeat]). */
+    public suspend fun schedule(input: ScheduleInput, idempotencyKey: String? = null): Scheduled =
+        json.decodeFromJsonElement(
+            request("POST", url("scheduled"), json.encodeToJsonElement(input), auth = true, idempotencyKey = idempotencyKey)
+                .getValue("data"),
+        )
+
+    /** Pending scheduled notifications, next first. */
+    public suspend fun listScheduled(): List<Scheduled> =
+        json.decodeFromJsonElement(ListSerializer(Scheduled.serializer()), request("GET", url("scheduled"), auth = true).getValue("data"))
+
+    public suspend fun getScheduled(id: String): Scheduled =
+        json.decodeFromJsonElement(request("GET", url("scheduled", id), auth = true).getValue("data"))
+
+    /** Cancels a scheduled notification and its repeats. */
+    public suspend fun cancelScheduled(id: String) {
+        request("DELETE", url("scheduled", id), auth = true)
+    }
+
+    // ─── Templates ─────────────────────────────────────────────────────────────
+
+    public suspend fun putTemplate(name: String, template: TemplateInput): Template =
+        json.decodeFromJsonElement(
+            request("PUT", url("templates", name), json.encodeToJsonElement(template), auth = true).getValue("data"),
+        )
+
+    public suspend fun listTemplates(): List<Template> =
+        json.decodeFromJsonElement(ListSerializer(Template.serializer()), request("GET", url("templates"), auth = true).getValue("data"))
+
+    public suspend fun getTemplate(name: String): Template =
+        json.decodeFromJsonElement(request("GET", url("templates", name), auth = true).getValue("data"))
+
+    public suspend fun deleteTemplate(name: String) {
+        request("DELETE", url("templates", name), auth = true)
+    }
+
+    // ─── Native apps (FCM) ─────────────────────────────────────────────────────
+
+    /**
+     * Registers this app's FCM registration token for [channels] (replacing an earlier list).
+     * Call it at every start and from `onNewToken`. Private channels need an apiKey with read access.
+     */
+    public suspend fun registerDevice(
+        token: String,
+        channels: List<String>,
+        platform: DevicePlatform = DevicePlatform.ANDROID,
+    ): DeviceRegistration {
+        val body = buildJsonObject {
+            put("token", JsonPrimitive(token))
+            put("platform", JsonPrimitive(platform.name.lowercase()))
+            put("channels", kotlinx.serialization.json.JsonArray(channels.map { JsonPrimitive(it) }))
+        }
+        val res = request("POST", url("push", "devices"), body)
+        val data = res.getValue("data").jsonObject
+        return DeviceRegistration(
+            id = data.getValue("id").jsonPrimitive.content,
+            channels = data.getValue("channels").jsonArray.map { it.jsonPrimitive.content },
+            missing = (res["meta"] as? JsonObject)?.get("missing")?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList(),
+        )
+    }
+
+    /** Removes a registration (for example on sign-out); false when it was not registered. */
+    public suspend fun unregisterDevice(token: String): Boolean =
+        request("POST", url("push", "devices", "unregister"), buildJsonObject { put("token", JsonPrimitive(token)) })
+            .getValue("data").jsonObject.getValue("unregistered").jsonPrimitive.content == "true"
+
     // ─── API keys (master API key only) ────────────────────────────────────────
 
     /**
@@ -327,7 +395,7 @@ public class NotificationClient(
     }
 
     public companion object {
-        public const val VERSION: String = "2.1.0"
+        public const val VERSION: String = "2.3.0"
         private val JSON_MEDIA = "application/json".toMediaType()
         private val sharedClient: OkHttpClient by lazy { OkHttpClient() }
 

@@ -13,7 +13,9 @@ Official clients for the Notification Manager API. Each one covers the whole API
 | PHP | [`php/`](php/) | copy one file, or Composer | PHP apps, Laravel |
 | WordPress | [`wordpress/`](wordpress/) | copy one file into your plugin | Admin notices in WordPress plugins |
 
-**Push:** the JavaScript SDK can subscribe a browser to Web Push (`subscribePush()`, with the `push-sw.js` service worker), so notifications arrive while the page is closed. Telegram delivery needs no SDK: link chats in the admin panel or let readers use the bot.
+**Push:** the JavaScript SDK can subscribe a browser to Web Push (`subscribePush()`, with the `push-sw.js` service worker), so notifications arrive while the page is closed. The JavaScript, Dart/Flutter and Kotlin SDKs register native apps for FCM (`registerDevice()`). Telegram delivery needs no SDK: link chats in the admin panel or let readers use the bot.
+
+**Templates and scheduling:** every SDK except WordPress can store templates, send with `template` + `vars`, and schedule notifications (once or repeating, time-zone aware).
 
 **Real time:** the JavaScript, Dart/Flutter and Kotlin SDKs also have `live()`. It keeps a WebSocket to `/ws` open, so changes arrive instantly, reconnects with backoff and resumes from the cursor. The JavaScript version falls back to polling where WebSocket is not available. Server-side SDKs keep polling `/feed`, which suits processes that run from cron or start and stop often.
 

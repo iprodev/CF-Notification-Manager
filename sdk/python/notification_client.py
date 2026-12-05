@@ -47,7 +47,7 @@ __all__ = [
     "NotificationAPIError",
 ]
 
-SDK_VERSION = "2.1.0"
+SDK_VERSION = "2.3.0"
 NotificationType = Literal["info", "success", "warning", "error"]
 Visibility = Literal["public", "private"]
 Scope = Literal["read", "publish", "manage"]
@@ -277,25 +277,28 @@ class NotificationClient:
     def notify(
         self,
         channel: str,
-        title: str,
-        body: str,
+        title: Optional[str] = None,
+        body: Optional[str] = None,
         *,
         format: Optional[str] = None,
         type: Optional[str] = None,
         url: Optional[str] = None,
         data: Optional[Dict[str, Any]] = None,
         ttl: Optional[int] = None,
+        template: Optional[str] = None,
+        vars: Optional[Dict[str, Any]] = None,
         idempotency_key: Optional[str] = None,
     ) -> Notification:
-        payload = _content(title, body, format, type, url, data, ttl)
+        """Sends to one channel. Give title and body, or template="name" with vars={...}."""
+        payload = _content(title, body, format, type, url, data, ttl, template, vars)
         payload["channel"] = channel
         res = self._request("POST", "/notify", payload, auth=True, idempotency_key=idempotency_key)
         return Notification.from_dict(res["data"])
 
     def broadcast(
         self,
-        title: str,
-        body: str,
+        title: Optional[str] = None,
+        body: Optional[str] = None,
         *,
         channels: Optional[List[str]] = None,
         all: bool = False,
@@ -304,12 +307,14 @@ class NotificationClient:
         url: Optional[str] = None,
         data: Optional[Dict[str, Any]] = None,
         ttl: Optional[int] = None,
+        template: Optional[str] = None,
+        vars: Optional[Dict[str, Any]] = None,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Sends to `channels` or, with all=True, to every channel. Returns {sent, channels, notifications}."""
         if bool(channels) == bool(all):
             raise ValueError("pass either channels=[...] or all=True")
-        payload = _content(title, body, format, type, url, data, ttl)
+        payload = _content(title, body, format, type, url, data, ttl, template, vars)
         if all:
             payload["all"] = True
         else:
@@ -364,6 +369,75 @@ class NotificationClient:
 
     def channel_stats(self, name: str) -> Dict[str, Any]:
         return self._request("GET", f"/channels/{_q(name)}/stats", auth=True)["data"]
+
+    # ─── Scheduled notifications ──────────────────────────────────────────────
+
+    def schedule(
+        self,
+        send_at: Any,
+        *,
+        channel: Optional[str] = None,
+        channels: Optional[List[str]] = None,
+        all: bool = False,
+        title: Optional[str] = None,
+        body: Optional[str] = None,
+        format: Optional[str] = None,
+        type: Optional[str] = None,
+        url: Optional[str] = None,
+        data: Optional[Dict[str, Any]] = None,
+        ttl: Optional[int] = None,
+        template: Optional[str] = None,
+        vars: Optional[Dict[str, Any]] = None,
+        repeat: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Sends later, once or repeatedly.
+
+        `send_at` is a datetime (timezone-aware), Unix milliseconds or an ISO 8601 string.
+        `repeat` is {"every": "hour"|"day"|"week"|"month", "interval"?, "timezone"?, "count"?, "until"?}.
+        Give exactly one of channel, channels or all=True.
+        """
+        payload = _content(title, body, format, type, url, data, ttl, template, vars)
+        if channel is not None:
+            payload["channel"] = channel
+        if channels is not None:
+            payload["channels"] = list(channels)
+        if all:
+            payload["all"] = True
+        payload["sendAt"] = _time(send_at)
+        if repeat is not None:
+            payload["repeat"] = dict(repeat)
+            if "until" in payload["repeat"]:
+                payload["repeat"]["until"] = _time(payload["repeat"]["until"])
+        return self._request("POST", "/scheduled", payload, auth=True, idempotency_key=idempotency_key)["data"]
+
+    def list_scheduled(self) -> List[Dict[str, Any]]:
+        return self._request("GET", "/scheduled", auth=True)["data"]
+
+    def get_scheduled(self, scheduled_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/scheduled/{_q(scheduled_id)}", auth=True)["data"]
+
+    def cancel_scheduled(self, scheduled_id: str) -> None:
+        self._request("DELETE", f"/scheduled/{_q(scheduled_id)}", auth=True)
+
+    # ─── Templates ────────────────────────────────────────────────────────────
+
+    def put_template(self, name: str, title: str, body: str, **fields: Any) -> Dict[str, Any]:
+        """Creates or replaces a template. Use {{name}} or {{name|fallback}} in title, body and url.
+
+        Optional fields: description, format, type, url, data, ttl.
+        """
+        payload = {"title": title, "body": body, **{k: v for k, v in fields.items() if v is not None}}
+        return self._request("PUT", f"/templates/{_q(name)}", payload, auth=True)["data"]
+
+    def list_templates(self) -> List[Dict[str, Any]]:
+        return self._request("GET", "/templates", auth=True)["data"]
+
+    def get_template(self, name: str) -> Dict[str, Any]:
+        return self._request("GET", f"/templates/{_q(name)}", auth=True)["data"]
+
+    def delete_template(self, name: str) -> None:
+        self._request("DELETE", f"/templates/{_q(name)}", auth=True)
 
     def session(self) -> Dict[str, Any]:
         """Describes the key in use: its scopes and channel patterns, or admin=True."""
@@ -599,19 +673,42 @@ def _retry_after(value: Optional[str]) -> Optional[int]:
 
 
 def _content(
-    title: str,
-    body: str,
+    title: Optional[str],
+    body: Optional[str],
     format: Optional[str],
     type: Optional[str],
     url: Optional[str],
     data: Optional[Dict[str, Any]],
     ttl: Optional[int],
+    template: Optional[str] = None,
+    vars: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    payload: Dict[str, Any] = {"title": title, "body": body}
-    for key, value in (("format", format), ("type", type), ("url", url), ("data", data), ("ttl", ttl)):
+    if template is None and (title is None or body is None):
+        raise ValueError("give title and body, or a template")
+    payload: Dict[str, Any] = {}
+    for key, value in (
+        ("title", title),
+        ("body", body),
+        ("format", format),
+        ("type", type),
+        ("url", url),
+        ("data", data),
+        ("ttl", ttl),
+        ("template", template),
+        ("vars", vars),
+    ):
         if value is not None:
             payload[key] = value
     return payload
+
+
+def _time(value: Any) -> Any:
+    """datetime → Unix ms; numbers and ISO strings pass through."""
+    if hasattr(value, "timestamp"):
+        if getattr(value, "tzinfo", None) is None:
+            raise ValueError("use a timezone-aware datetime")
+        return int(value.timestamp() * 1000)
+    return value
 
 
 # ─── CLI ───────────────────────────────────────────────────────────────────────

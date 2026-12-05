@@ -86,3 +86,34 @@ await admin.revokeKey(created.key.id);
 ```
 
 Outside the key's scopes or channels you get `NotificationApiException` with code `FORBIDDEN` (403).
+
+## Native push (FCM) in Flutter
+
+With [firebase_messaging](https://pub.dev/packages/firebase_messaging) set up in your app and `FCM_SERVICE_ACCOUNT` on the server, register the device token so the API pushes new notifications to it:
+
+```dart
+final client = NotificationClient(url);                       // apiKey: a read key, for private channels
+final platform = Platform.isIOS ? DevicePlatform.ios : DevicePlatform.android;
+final token = await FirebaseMessaging.instance.getToken();
+if (token != null) await client.registerDevice(token, ['my-shop'], platform: platform);
+FirebaseMessaging.instance.onTokenRefresh.listen((t) => client.registerDevice(t, ['my-shop'], platform: platform));
+// on sign-out: await client.unregisterDevice(token);
+```
+
+Each message carries `data` with `id`, `channel`, `type`, `url` and `createdAt`, for example to open the right screen in `onMessageOpenedApp`.
+
+## Templates and scheduling (server side)
+
+```dart
+await admin.putTemplate('order-shipped', title: 'Order {{orderId}} shipped', body: 'Hi {{name|there}}', format: 'text');
+await admin.notify(channel: 'my-shop', template: 'order-shipped', vars: {'orderId': 1042});
+await admin.schedule(
+  channel: 'team',
+  title: 'Stand-up',
+  body: 'In 10 minutes',
+  sendAt: DateTime(2026, 12, 7, 9, 20),
+  repeat: const Repeat(every: 'day', timezone: 'Europe/Stockholm', count: 30),
+);
+```
+
+`listScheduled()`, `getScheduled(id)`, `cancelScheduled(id)`, `listTemplates()` and `deleteTemplate(name)` complete the set.

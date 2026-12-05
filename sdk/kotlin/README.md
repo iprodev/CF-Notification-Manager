@@ -16,7 +16,7 @@ dependencies {
 }
 ```
 
-Or run `gradle publishToMavenLocal` in this folder and depend on `io.github.iprodev:cf-notifications:2.1.0` from `mavenLocal()`.
+Or run `gradle publishToMavenLocal` in this folder and depend on `io.github.iprodev:cf-notifications:2.3.0` from `mavenLocal()`.
 
 ## Android: live list that stops in the background
 
@@ -67,3 +67,25 @@ admin.revokeKey(created.key.id)
 ```
 
 Outside the key's scopes or channels you get `NotificationApiException` with code `FORBIDDEN` (403).
+
+## Native push (FCM) on Android
+
+With Firebase Messaging in your app and `FCM_SERVICE_ACCOUNT` on the server, register the token so the API pushes new notifications to the device:
+
+```kotlin
+val client = NotificationClient(url)                          // apiKey = a read key, for private channels
+val token = FirebaseMessaging.getInstance().token.await()
+client.registerDevice(token, listOf("my-shop"), DevicePlatform.ANDROID)
+// In your FirebaseMessagingService: override fun onNewToken(token: String) → registerDevice again.
+```
+
+Each message carries `data` with `id`, `channel`, `type`, `url` and `createdAt`.
+
+## Templates and scheduling (server side)
+
+```kotlin
+admin.putTemplate("order-shipped", TemplateInput(title = "Order {{orderId}} shipped", body = "Hi {{name|there}}", format = "text"))
+admin.notify(NotifyInput("my-shop", template = "order-shipped", vars = mapOf("orderId" to "1042")))
+admin.schedule(ScheduleInput(sendAt = Instant.parse("2026-12-07T08:20:00Z").toEpochMilli(), channel = "team",
+    title = "Stand-up", body = "In 10 minutes", repeat = Repeat(every = "day", timezone = "Europe/Stockholm", count = 30)))
+```

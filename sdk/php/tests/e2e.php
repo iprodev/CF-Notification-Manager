@@ -122,5 +122,34 @@ check(count(array_filter($admin->listKeys(), fn($k) => $k['id'] === $created['ke
 check($admin->revokeKey($created['key']['id'])['revokedAt'] !== null, 'revokeKey');
 expectError(fn() => $keySync->sync(), 'UNAUTHORIZED', 'revoked key');
 
+// Templates and scheduling.
+$tpl = 'phptpl-' . bin2hex(random_bytes(4));
+$sch = 'phpsch-' . bin2hex(random_bytes(4));
+$t   = $admin->putTemplate($tpl, ['title' => 'Order {{orderId}} shipped', 'body' => 'Hi {{name|there}}', 'format' => 'text']);
+check(array_column($t['variables'], 'name') === ['name', 'orderId'], 'putTemplate lists variables');
+$n = $admin->notify(['channel' => $sch, 'template' => $tpl, 'vars' => ['orderId' => 42]]);
+check($n['title'] === 'Order 42 shipped' && $n['bodyText'] === 'Hi there', 'notify fills in the template');
+$e = expectError(fn() => $admin->notify(['channel' => $sch, 'template' => $tpl]), 'INVALID_BODY', 'missing variable');
+check($e !== null && $e->details[0]['path'] === 'vars.orderId', 'details name the missing variable');
+
+$once = $admin->schedule(['channel' => $sch, 'title' => 'Later', 'body' => 'x', 'format' => 'text', 'sendAt' => new DateTimeImmutable('+2 seconds')]);
+check($once['repeat'] === null, 'schedule once');
+$weekly = $admin->schedule([
+    'channel' => $sch, 'template' => $tpl, 'vars' => ['orderId' => 7], 'sendAt' => (int) (microtime(true) * 1000) + 86400000,
+    'repeat' => ['every' => 'week', 'timezone' => 'Europe/Stockholm', 'count' => 3],
+]);
+check($weekly['title'] === 'Order 7 shipped' && $weekly['repeat']['count'] === 3, 'schedule weekly with a template');
+check(count(array_filter($admin->listScheduled(), fn($s) => $s['id'] === $weekly['id'])) === 1, 'listScheduled');
+$admin->cancelScheduled($weekly['id']);
+expectError(fn() => $admin->getScheduled($weekly['id']), 'NOT_FOUND', 'cancelled schedule');
+$schSync = $reader->sync([$sch]);
+$titles  = [];
+for ($i = 0; $i < 20 && !in_array('Later', $titles, true); $i++) {
+    usleep(500000);
+    $titles = array_column($schSync->sync()['notifications'], 'title');
+}
+check(in_array('Later', $titles, true), 'the scheduled notification was published');
+$admin->deleteTemplate($tpl);
+
 echo $failures ? "FAILED ($failures)\n" : "OK\n";
 exit($failures ? 1 : 0);

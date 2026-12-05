@@ -62,3 +62,18 @@ admin.revoke_key(&created.key.id).await?;
 ```
 
 Outside the key's scopes or channels you get an `Error` with code `FORBIDDEN` (status 403).
+
+## Templates and scheduling
+
+```rust
+use cf_notifications::{Content, Repeat, ScheduleTarget};
+
+admin.put_template("order-shipped", "Order {{orderId}} shipped", "Hi {{name|there}}", Some(serde_json::json!({ "format": "text" }))).await?;
+admin.notify("my-shop", Content::template("order-shipped").var("orderId", 1042), None).await?;
+
+let s = admin
+    .schedule(ScheduleTarget::Channel("team".into()), Content::new("Stand-up", "In 10 minutes"), first_ms,
+              Some(Repeat::every("day").timezone("Europe/Stockholm").count(30)), None)
+    .await?;
+admin.cancel_scheduled(&s.id).await?;
+```

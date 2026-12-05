@@ -7,7 +7,7 @@ import 'errors.dart';
 import 'feed_sync.dart';
 import 'models.dart';
 
-const String sdkVersion = '2.1.0';
+const String sdkVersion = '2.3.0';
 
 /// Client for one deployment of the Notification Manager API.
 ///
@@ -112,21 +112,25 @@ class NotificationClient {
 
   /// Sends a notification to one channel. With [idempotencyKey], retries within
   /// 24 hours return the original notification instead of sending again.
+  ///
+  /// Give [title] and [body], or a [template] name with [vars] for its `{{placeholders}}`.
   Future<CfNotification> notify({
     required String channel,
-    required String title,
-    required String body,
+    String? title,
+    String? body,
     String? format,
     NotificationType? type,
     String? url,
     Map<String, dynamic>? data,
     int? ttl,
+    String? template,
+    Map<String, Object>? vars,
     String? idempotencyKey,
   }) async {
     final res = await _request(
       'POST',
       '/notify',
-      body: {'channel': channel, ..._content(title, body, format, type, url, data, ttl)},
+      body: {'channel': channel, ..._content(title, body, format, type, url, data, ttl, template, vars)},
       auth: true,
       idempotencyKey: idempotencyKey,
     );
@@ -137,13 +141,15 @@ class NotificationClient {
   Future<BroadcastResult> broadcast({
     List<String>? channels,
     bool all = false,
-    required String title,
-    required String body,
+    String? title,
+    String? body,
     String? format,
     NotificationType? type,
     String? url,
     Map<String, dynamic>? data,
     int? ttl,
+    String? template,
+    Map<String, Object>? vars,
     String? idempotencyKey,
   }) async {
     if ((channels != null && channels.isNotEmpty) == all) {
@@ -154,7 +160,7 @@ class NotificationClient {
       '/broadcast',
       body: {
         if (all) 'all': true else 'channels': channels,
-        ..._content(title, body, format, type, url, data, ttl),
+        ..._content(title, body, format, type, url, data, ttl, template, vars),
       },
       auth: true,
       idempotencyKey: idempotencyKey,
@@ -244,6 +250,127 @@ class NotificationClient {
   /// Describes the key in use: `{via, admin, scopes?, channels?, expiresAt}`.
   Future<Map<String, dynamic>> session() async =>
       ((await _request('GET', '/auth/session', auth: true))['data'] as Map).cast<String, dynamic>();
+
+  // ─── Scheduled notifications ───────────────────────────────────────────────
+
+  /// Sends a notification at [sendAt], once or with [repeat]. Give exactly one of
+  /// [channel], [channels] or [all], and the content or a [template] with [vars].
+  Future<ScheduledNotification> schedule({
+    required DateTime sendAt,
+    String? channel,
+    List<String>? channels,
+    bool all = false,
+    String? title,
+    String? body,
+    String? format,
+    NotificationType? type,
+    String? url,
+    Map<String, dynamic>? data,
+    int? ttl,
+    String? template,
+    Map<String, Object>? vars,
+    Repeat? repeat,
+    String? idempotencyKey,
+  }) async {
+    final res = await _request(
+      'POST',
+      '/scheduled',
+      body: {
+        if (channel != null) 'channel': channel,
+        if (channels != null) 'channels': channels,
+        if (all) 'all': true,
+        ..._content(title, body, format, type, url, data, ttl, template, vars),
+        'sendAt': sendAt.millisecondsSinceEpoch,
+        if (repeat != null) 'repeat': repeat.toJson(),
+      },
+      auth: true,
+      idempotencyKey: idempotencyKey,
+    );
+    return ScheduledNotification.fromJson((res['data'] as Map).cast<String, dynamic>());
+  }
+
+  /// Pending scheduled notifications, next first.
+  Future<List<ScheduledNotification>> listScheduled() async {
+    final res = await _request('GET', '/scheduled', auth: true);
+    return (res['data'] as List)
+        .map((s) => ScheduledNotification.fromJson((s as Map).cast<String, dynamic>()))
+        .toList();
+  }
+
+  Future<ScheduledNotification> getScheduled(String id) async {
+    final res = await _request('GET', '/scheduled/${Uri.encodeComponent(id)}', auth: true);
+    return ScheduledNotification.fromJson((res['data'] as Map).cast<String, dynamic>());
+  }
+
+  /// Cancels a scheduled notification and its repeats.
+  Future<void> cancelScheduled(String id) async {
+    await _request('DELETE', '/scheduled/${Uri.encodeComponent(id)}', auth: true);
+  }
+
+  // ─── Templates ─────────────────────────────────────────────────────────────
+
+  /// Creates or replaces a template; use `{{name}}` or `{{name|fallback}}` in title, body and url.
+  Future<Map<String, dynamic>> putTemplate(
+    String name, {
+    required String title,
+    required String body,
+    String? description,
+    String? format,
+    NotificationType? type,
+    String? url,
+    Map<String, dynamic>? data,
+    int? ttl,
+  }) async {
+    final res = await _request('PUT', '/templates/${Uri.encodeComponent(name)}',
+        body: {
+          'title': title,
+          'body': body,
+          if (description != null) 'description': description,
+          if (format != null) 'format': format,
+          if (type != null) 'type': type.name,
+          if (url != null) 'url': url,
+          if (data != null) 'data': data,
+          if (ttl != null) 'ttl': ttl,
+        },
+        auth: true);
+    return (res['data'] as Map).cast<String, dynamic>();
+  }
+
+  Future<List<Map<String, dynamic>>> listTemplates() async {
+    final res = await _request('GET', '/templates', auth: true);
+    return (res['data'] as List).map((t) => (t as Map).cast<String, dynamic>()).toList();
+  }
+
+  Future<void> deleteTemplate(String name) async {
+    await _request('DELETE', '/templates/${Uri.encodeComponent(name)}', auth: true);
+  }
+
+  // ─── Native apps (FCM) ─────────────────────────────────────────────────────
+
+  /// Registers this app's FCM registration token (from firebase_messaging) for [channels],
+  /// replacing an earlier list. Call it at every start and on `onTokenRefresh`.
+  /// Private channels need an [apiKey] with read access.
+  Future<({String id, List<String> channels, List<String> missing})> registerDevice(
+    String token,
+    List<String> channels, {
+    required DevicePlatform platform,
+  }) async {
+    final res = await _request('POST', '/push/devices',
+        body: {'token': token, 'platform': platform.name, 'channels': channels});
+    final data = (res['data'] as Map).cast<String, dynamic>();
+    final meta = (res['meta'] as Map?)?.cast<String, dynamic>() ?? const {};
+    return (
+      id: data['id'] as String,
+      channels: (data['channels'] as List).cast<String>(),
+      missing: ((meta['missing'] as List?) ?? const []).cast<String>(),
+    );
+  }
+
+  /// Removes a registration (for example on sign-out). False when it was not registered.
+  Future<bool> unregisterDevice(String token) async {
+    final res = await _request('POST', '/push/devices/unregister', body: {'token': token});
+    return (res['data'] as Map)['unregistered'] == true;
+  }
 
   // ─── API keys (master API key only) ────────────────────────────────────────
 
@@ -337,23 +464,31 @@ class NotificationClient {
   }
 
   static Map<String, dynamic> _content(
-    String title,
-    String body,
+    String? title,
+    String? body,
     String? format,
     NotificationType? type,
     String? url,
     Map<String, dynamic>? data,
-    int? ttl,
-  ) =>
-      {
-        'title': title,
-        'body': body,
-        if (format != null) 'format': format,
-        if (type != null) 'type': type.name,
-        if (url != null) 'url': url,
-        if (data != null) 'data': data,
-        if (ttl != null) 'ttl': ttl,
-      };
+    int? ttl, [
+    String? template,
+    Map<String, Object>? vars,
+  ]) {
+    if (template == null && (title == null || body == null)) {
+      throw ArgumentError('Give title and body, or a template');
+    }
+    return {
+      if (title != null) 'title': title,
+      if (body != null) 'body': body,
+      if (template != null) 'template': template,
+      if (vars != null) 'vars': vars,
+      if (format != null) 'format': format,
+      if (type != null) 'type': type.name,
+      if (url != null) 'url': url,
+      if (data != null) 'data': data,
+      if (ttl != null) 'ttl': ttl,
+    };
+  }
 
   static List<CfNotification> _notifications(Object? list) =>
       ((list as List?) ?? const []).map((n) => CfNotification.fromJson((n as Map).cast<String, dynamic>())).toList();

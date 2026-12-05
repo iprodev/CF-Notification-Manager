@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { hub, type AppContext, type AppEnv } from '../context';
 import { assertScope, requireAuth } from '../lib/auth';
+import { resolveContent, type ContentInput } from '../lib/content';
 import { canonicalJson, sha256Hex } from '../lib/crypto';
 import { ApiError, ok, readJson, validationError } from '../lib/http';
 import { prepareBody } from '../lib/sanitize';
@@ -8,16 +9,6 @@ import { broadcastSchema, idempotencyKeySchema, notifySchema } from '../lib/sche
 import { channelMatches, type JsonObject, type NotificationContent, type PublishRequest } from '../types';
 
 export const notifyRoutes = new Hono<AppEnv>();
-
-interface ContentInput {
-  title: string;
-  body: string;
-  format: 'html' | 'text';
-  type: NotificationContent['type'];
-  url?: string;
-  data?: Record<string, unknown>;
-  ttl?: number;
-}
 
 export async function buildContent(input: ContentInput): Promise<NotificationContent> {
   const { body, bodyText } = await prepareBody(input.body, input.format);
@@ -32,7 +23,11 @@ export async function buildContent(input: ContentInput): Promise<NotificationCon
   return content;
 }
 
-async function idempotency(c: AppContext, route: string, payload: unknown): Promise<PublishRequest['idempotency']> {
+export async function idempotency(
+  c: AppContext,
+  route: string,
+  payload: unknown,
+): Promise<PublishRequest['idempotency']> {
   const raw = c.req.header('idempotency-key');
   if (raw === undefined) return undefined;
   const parsed = idempotencyKeySchema.safeParse(raw);
@@ -70,8 +65,9 @@ notifyRoutes.post('/notify', requireAuth('publish'), async (c) => {
   const json = await readJson(c);
   const parsed = notifySchema.safeParse(json);
   if (!parsed.success) throw validationError(parsed.error);
-  const { channel, ...input } = parsed.data;
+  const { channel, ...fields } = parsed.data;
   assertScope(c.get('principal'), 'publish', channel);
+  const input = await resolveContent(c, fields);
 
   const result = await publish(c, 'notify', [channel], input, json);
   return ok(c, result.notifications[0], result.replayed ? 200 : 201);
@@ -81,8 +77,9 @@ notifyRoutes.post('/broadcast', requireAuth('publish'), async (c) => {
   const json = await readJson(c);
   const parsed = broadcastSchema.safeParse(json);
   if (!parsed.success) throw validationError(parsed.error);
-  const { channels, all, ...input } = parsed.data;
+  const { channels, all, ...fields } = parsed.data;
   const principal = c.get('principal');
+  const input = await resolveContent(c, fields);
 
   let targets: string[];
   if (all) {

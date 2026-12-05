@@ -9,6 +9,16 @@
 import { getPushSettings, type PushSettings } from '../config';
 import { base64UrlEncode } from '../lib/crypto';
 import { principalCanRead, type Notification, type Principal, type Scope, type Visibility } from '../types';
+import {
+  fcmMessage,
+  fetchAccessToken,
+  parseServiceAccount,
+  sendFcm,
+  type AccessToken,
+  type DevicePlatform,
+  type FcmOutcome,
+  type ServiceAccount,
+} from './fcm';
 import { classifyTelegram, telegramCall, telegramText, type TelegramOutcome } from './telegram';
 import { generateVapidKeys, sendWebPush, type PushOutcome, type VapidKeys } from './webpush';
 
@@ -72,11 +82,21 @@ CREATE TABLE IF NOT EXISTS push_retries (
 CREATE INDEX IF NOT EXISTS push_retries_due ON push_retries (next_at);
 `;
 
+/** v4: native app devices (FCM) share the subscriptions table with browsers. */
+export const DEVICE_SCHEMA = `
+ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'webpush';
+ALTER TABLE push_subscriptions ADD COLUMN platform TEXT;
+`;
+
+/** "webpush" jobs and retries cover every row of push_subscriptions (browsers and FCM devices). */
 type Kind = 'webpush' | 'telegram';
 type Row = Record<string, SqlStorageValue>;
 
 interface SubscriptionRow extends Row {
   id: string;
+  kind: string;
+  platform: string | null;
+  /** Web Push endpoint URL, or the FCM registration token. */
   endpoint: string;
   p256dh: string;
   auth: string;
@@ -113,6 +133,9 @@ interface RetryRow extends Row {
 }
 
 export interface WebPushSubscribeInput {
+  /** Default "webpush". For "fcm", endpoint is the registration token and p256dh/auth are empty. */
+  kind?: 'webpush' | 'fcm';
+  platform?: DevicePlatform | null;
   endpoint: string;
   p256dh: string;
   auth: string;
@@ -135,7 +158,9 @@ export interface TelegramSubscription {
 }
 
 export interface PushStats {
+  /** byChannel counts browsers and app devices together. */
   webPush: { enabled: boolean; subscriptions: number; byChannel: { channel: string; subscribers: number }[] };
+  fcm: { enabled: boolean; devices: number; byPlatform: Record<string, number> };
   telegram: { enabled: boolean; botUsername: string | null; chats: number; subscriptions: number };
   pending: { jobs: number; retries: number };
 }
@@ -145,6 +170,9 @@ export class PushService {
   /** Outgoing HTTP; tests replace it. */
   fetch: typeof fetch = (input, init) => fetch(input, init);
   private readonly settings: PushSettings;
+  private readonly serviceAccount: ServiceAccount | null;
+  private fcmToken: AccessToken | null = null;
+  private fcmTokenPending: Promise<AccessToken> | null = null;
   private vapidCache: VapidKeys | null = null;
   private readonly authCache = new Map<string, { value: string; until: number }>();
 
@@ -155,6 +183,7 @@ export class PushService {
     private readonly channelVisibility: (names: string[]) => Map<string, Visibility>,
   ) {
     this.settings = getPushSettings(env);
+    this.serviceAccount = parseServiceAccount(this.settings.fcmServiceAccount);
   }
 
   private all<T extends Row>(query: string, ...params: unknown[]): T[] {
@@ -163,6 +192,10 @@ export class PushService {
 
   private first<T extends Row>(query: string, ...params: unknown[]): T | null {
     return this.all<T>(query, ...params)[0] ?? null;
+  }
+
+  get fcmEnabled(): boolean {
+    return this.serviceAccount !== null;
   }
 
   get telegramEnabled(): boolean {
@@ -203,11 +236,13 @@ export class PushService {
     }
     const id = existing?.id ?? `ps_${base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)))}`;
     this.sql.exec(
-      `INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, key_id, admin, created_at, failures)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-       ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth,
-         key_id = excluded.key_id, admin = excluded.admin, failures = 0`,
+      `INSERT INTO push_subscriptions (id, kind, platform, endpoint, p256dh, auth, key_id, admin, created_at, failures)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+       ON CONFLICT (endpoint) DO UPDATE SET kind = excluded.kind, platform = excluded.platform,
+         p256dh = excluded.p256dh, auth = excluded.auth, key_id = excluded.key_id, admin = excluded.admin, failures = 0`,
       id,
+      input.kind ?? 'webpush',
+      input.platform ?? null,
       input.endpoint,
       input.p256dh,
       input.auth,
@@ -363,9 +398,18 @@ export class PushService {
   stats(): PushStats {
     const count = (q: string) => this.first<{ n: number }>(q)?.n ?? 0;
     return {
+      fcm: {
+        enabled: this.fcmEnabled,
+        devices: count("SELECT COUNT(*) AS n FROM push_subscriptions WHERE kind = 'fcm'"),
+        byPlatform: Object.fromEntries(
+          this.all<{ platform: string; n: number }>(
+            "SELECT COALESCE(platform, 'unknown') AS platform, COUNT(*) AS n FROM push_subscriptions WHERE kind = 'fcm' GROUP BY platform",
+          ).map((r) => [r.platform, r.n]),
+        ),
+      },
       webPush: {
         enabled: true,
-        subscriptions: count('SELECT COUNT(*) AS n FROM push_subscriptions'),
+        subscriptions: count("SELECT COUNT(*) AS n FROM push_subscriptions WHERE kind = 'webpush'"),
         byChannel: this.all<{ channel: string; subscribers: number }>(
           'SELECT channel, COUNT(*) AS subscribers FROM push_subscription_channels GROUP BY channel ORDER BY channel',
         ),
@@ -515,15 +559,30 @@ export class PushService {
       ) {
         return;
       }
-      counters.attempted++;
-      outcome = await sendWebPush(sub, webPushPayload(n), {
-        vapid: await this.vapid(),
-        subject: this.subject(),
-        ttlSeconds: (n.expiresAt - now) / 1000,
-        urgency: n.type === 'error' || n.type === 'warning' ? 'high' : 'normal',
-        fetch: this.fetch,
-        authCache: this.authCache,
-      });
+      if (sub.kind === 'fcm') {
+        if (!this.serviceAccount) return; // FCM was turned off; keep the device for later
+        counters.attempted++;
+        const fcm = await this.sendToDevice(sub, n, now);
+        if (fcm.status === 'auth') {
+          // The access token was rejected: get a new one and try again in the next batch.
+          this.fcmToken = null;
+          this.meta.set('fcm_token', '');
+          if (attempts + 1 < MAX_ATTEMPTS) this.addRetry(kind, target, n, attempts + 1, now);
+          return;
+        } else {
+          outcome = fcm;
+        }
+      } else {
+        counters.attempted++;
+        outcome = await sendWebPush(sub, webPushPayload(n), {
+          vapid: await this.vapid(),
+          subject: this.subject(),
+          ttlSeconds: (n.expiresAt - now) / 1000,
+          urgency: n.type === 'error' || n.type === 'warning' ? 'high' : 'normal',
+          fetch: this.fetch,
+          authCache: this.authCache,
+        });
+      }
       this.afterWebPush(sub, outcome, now);
     } else {
       const row = this.first<TelegramRow>(
@@ -550,6 +609,35 @@ export class PushService {
       this.addRetry(kind, target, n, attempts + 1, now + backoff);
     }
     if (outcome.status === 'migrated') this.addRetry(kind, outcome.chatId, n, attempts + 1, now);
+  }
+
+  private async sendToDevice(sub: SubscriptionRow, n: Notification, now: number): Promise<FcmOutcome> {
+    const sa = this.serviceAccount!;
+    let token: string;
+    try {
+      token = await this.fcmAccessToken(sa, now);
+    } catch (err) {
+      return { status: 'retry', detail: String(err) };
+    }
+    const platform = (sub.platform ?? 'android') as DevicePlatform;
+    return sendFcm(sa.project_id, token, fcmMessage(sub.endpoint, platform, n, now), this.fetch);
+  }
+
+  /** OAuth access token for FCM, shared by parallel sends and kept in storage until it expires. */
+  private async fcmAccessToken(sa: ServiceAccount, now: number): Promise<string> {
+    if (!this.fcmToken) {
+      const stored = this.meta.get('fcm_token');
+      if (stored) this.fcmToken = JSON.parse(stored) as AccessToken;
+    }
+    const t = this.fcmToken;
+    if (t && t.email === sa.client_email && t.expiresAt > now + 120_000) return t.token;
+    this.fcmTokenPending ??= fetchAccessToken(sa, this.fetch, now).finally(() => {
+      this.fcmTokenPending = null;
+    });
+    const fresh = await this.fcmTokenPending;
+    this.fcmToken = fresh;
+    this.meta.set('fcm_token', JSON.stringify(fresh));
+    return fresh.token;
   }
 
   private subscribed(kind: Kind, target: string, channel: string): boolean {

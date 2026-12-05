@@ -59,3 +59,17 @@ reader.session()  # {"via": "key", "scopes": ["read"], ...}
 ```
 
 Outside the key's scopes or channels you get `NotificationAPIError` with code `FORBIDDEN` (403); a revoked key gets `UNAUTHORIZED` (401).
+
+## Templates and scheduling
+
+```python
+admin.put_template("order-shipped", "Order {{orderId}} shipped", "Hi {{name|there}}", format="text")
+admin.notify("my-shop", template="order-shipped", vars={"orderId": 1042})
+
+import datetime, zoneinfo
+first = datetime.datetime(2026, 12, 7, 9, 20, tzinfo=zoneinfo.ZoneInfo("Europe/Stockholm"))
+s = admin.schedule(first, channel="team", title="Stand-up", body="In 10 minutes",
+                   repeat={"every": "day", "timezone": "Europe/Stockholm", "count": 30})
+admin.list_scheduled()
+admin.cancel_scheduled(s["id"])
+```

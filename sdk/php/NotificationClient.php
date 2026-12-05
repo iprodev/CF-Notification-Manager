@@ -44,7 +44,7 @@ class ApiException extends \RuntimeException
 
 class NotificationClient
 {
-    public const VERSION = '2.1.0';
+    public const VERSION = '2.3.0';
 
     private string $baseUrl;
     private ?string $apiKey;
@@ -249,6 +249,72 @@ class NotificationClient
     public function channelStats(string $name): array
     {
         return $this->request('GET', '/channels/' . rawurlencode($name) . '/stats', null, true)['data'];
+    }
+
+    // ─── Scheduled notifications ─────────────────────────────────────────────
+
+    /**
+     * Sends later, once or repeatedly. $input holds channel, channels or all => true, the content
+     * (or template + vars), sendAt (DateTimeInterface, Unix ms or ISO 8601) and optionally
+     * repeat => ['every' => 'hour'|'day'|'week'|'month', 'interval', 'timezone', 'count', 'until'].
+     */
+    public function schedule(array $input, ?string $idempotencyKey = null): array
+    {
+        $input['sendAt'] = self::time($input['sendAt'] ?? null);
+        if (isset($input['repeat']['until'])) {
+            $input['repeat']['until'] = self::time($input['repeat']['until']);
+        }
+        return $this->request('POST', '/scheduled', $input, true, $idempotencyKey)['data'];
+    }
+
+    /** @return array[] */
+    public function listScheduled(): array
+    {
+        return $this->request('GET', '/scheduled', null, true)['data'];
+    }
+
+    public function getScheduled(string $id): array
+    {
+        return $this->request('GET', '/scheduled/' . rawurlencode($id), null, true)['data'];
+    }
+
+    public function cancelScheduled(string $id): void
+    {
+        $this->request('DELETE', '/scheduled/' . rawurlencode($id), null, true);
+    }
+
+    // ─── Templates ───────────────────────────────────────────────────────────
+
+    /**
+     * Creates or replaces a template. Use {{name}} or {{name|fallback}} in title, body and url;
+     * send with notify(['channel' => …, 'template' => $name, 'vars' => […]]).
+     *
+     * @param array{title: string, body: string, description?: string, format?: string, type?: string, url?: string, data?: array, ttl?: int} $template
+     */
+    public function putTemplate(string $name, array $template): array
+    {
+        return $this->request('PUT', '/templates/' . rawurlencode($name), $template, true)['data'];
+    }
+
+    /** @return array[] */
+    public function listTemplates(): array
+    {
+        return $this->request('GET', '/templates', null, true)['data'];
+    }
+
+    public function getTemplate(string $name): array
+    {
+        return $this->request('GET', '/templates/' . rawurlencode($name), null, true)['data'];
+    }
+
+    public function deleteTemplate(string $name): void
+    {
+        $this->request('DELETE', '/templates/' . rawurlencode($name), null, true);
+    }
+
+    private static function time(mixed $value): mixed
+    {
+        return $value instanceof \DateTimeInterface ? (int) ($value->format('U.u') * 1000) : $value;
     }
 
     /** Describes the key in use: its scopes and channel patterns, or admin => true. */

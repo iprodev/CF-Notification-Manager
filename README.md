@@ -5,7 +5,8 @@ A self-hosted notification API on Cloudflare Workers. You publish notifications 
 Runs entirely on a free Cloudflare account, without a domain.
 
 - **Real time:** a WebSocket at `/ws` pushes every change the moment it happens. A client stays connected all day for a handful of requests, and the admin panel uses it too.
-- **Push notifications:** every new notification can reach browsers and phones through Web Push (a ready-made subscribe page, a service worker and an SDK helper; VAPID keys are created for you) and Telegram chats through your own bot. Delivery is batched to stay within the free plan.
+- **Push notifications:** every new notification can reach browsers and phones through Web Push (a ready-made subscribe page, a service worker and an SDK helper; VAPID keys are created for you), native Android, iOS and Flutter apps through Firebase Cloud Messaging, and Telegram chats through your own bot. Delivery is batched to stay within the free plan.
+- **Templates and scheduling:** reusable messages with `{{variables}}`, and notifications sent later or every hour, day, week or month, in your time zone.
 - **Incremental sync:** `GET /feed?channels=a,b&since=<cursor>` returns only what changed across up to 50 channels in a single request.
 - **Access control:** public or private channels, and scoped API keys (`read`, `publish`, `manage`, limited to channel patterns, with optional expiry) that you can revoke at any time. Ship apps a read-only key and keep the master key on your server.
 - **Strongly consistent storage:** a SQLite-backed Durable Object with exact counters, stable pagination and automatic expiry.
@@ -53,6 +54,7 @@ curl -H "Authorization: Bearer nmk_…" "https://<your-worker>.workers.dev/feed?
    | `UI_PASSWORD` | Admin panel password, 8 or more characters |
    | `API_KEY` | A long random string for publishing |
    | `TELEGRAM_BOT_TOKEN` | Optional: a bot token from @BotFather, for Telegram delivery |
+   | `FCM_SERVICE_ACCOUNT` | Optional: the Firebase service account JSON, for native app push |
 
 5. Open **Actions → Deploy → Run workflow**. After that, every push to `main` tests and deploys automatically.
 
@@ -85,7 +87,8 @@ sdk/e2e/run.sh                   # every SDK against a local Worker
 | `src/index.ts` | Hono app: middleware, CORS, rate limiting, routes, errors |
 | `src/hub.ts` | `NotificationHub` Durable Object (SQLite schema, feed, sessions, keys, visibility, expiry) |
 | `src/routes/` | HTTP handlers |
-| `src/push/` | Web Push (VAPID, RFC 8291 encryption), Telegram, batched delivery |
+| `src/push/` | Web Push (VAPID, RFC 8291 encryption), FCM, Telegram, batched delivery |
+| `src/templates.ts`, `src/schedule.ts` | Template rendering; recurrence with time zones |
 | `src/lib/` | Validation, HTML sanitizer, auth, cursors, helpers |
 | `public/` | Static files: landing page, admin panel, subscribe page, icons, `_headers` |
 | `docs/` | `guide.md`, `openapi.mjs` and `llms.txt`, the sources of the online docs |

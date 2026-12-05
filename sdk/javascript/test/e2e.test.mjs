@@ -206,3 +206,60 @@ test('private channels and scoped keys', { skip: !BASE }, async () => {
   assert.ok((await admin.revokeKey(key.id)).revokedAt);
   await assert.rejects(sync.sync(), (e) => e.code === 'UNAUTHORIZED' && e.status === 401);
 });
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('templates, scheduling and devices', { skip: !BASE }, async () => {
+  const admin = new NotificationClient(BASE, { apiKey: KEY });
+  const tpl = uniq('jstpl');
+  const ch = uniq('jssch');
+
+  const template = await admin.putTemplate(tpl, {
+    title: 'Order {{orderId}} shipped',
+    body: 'Hi {{name|there}}',
+    format: 'text',
+    type: 'success',
+  });
+  assert.deepEqual(template.variables, [
+    { name: 'name', required: false },
+    { name: 'orderId', required: true },
+  ]);
+  assert.ok((await admin.listTemplates()).some((t) => t.name === tpl));
+  const n = await admin.notify({ channel: ch, template: tpl, vars: { orderId: 42 } });
+  assert.equal(n.title, 'Order 42 shipped');
+  assert.equal(n.bodyText, 'Hi there');
+  await assert.rejects(admin.notify({ channel: ch, template: tpl }), (e) => e.details[0].path === 'vars.orderId');
+
+  // Once, two seconds from now.
+  const once = await admin.schedule({ channel: ch, title: 'Later', body: 'x', format: 'text', sendAt: new Date(Date.now() + 2000) });
+  assert.equal(once.repeat, null);
+  assert.equal((await admin.getScheduled(once.id)).title, 'Later');
+  const weekly = await admin.schedule({
+    channel: ch,
+    template: tpl,
+    vars: { orderId: 7 },
+    sendAt: Date.now() + 86_400_000,
+    repeat: { every: 'week', timezone: 'Europe/Stockholm', count: 3 },
+  });
+  assert.equal(weekly.title, 'Order 7 shipped');
+  assert.ok((await admin.listScheduled()).some((s) => s.id === weekly.id));
+  await admin.cancelScheduled(weekly.id);
+  await assert.rejects(admin.getScheduled(weekly.id), (e) => e.status === 404);
+
+  const reader = new NotificationClient(BASE).sync([ch]);
+  let titles = [];
+  for (let i = 0; i < 20 && !titles.includes('Later'); i++) {
+    await wait(500);
+    titles = (await reader.sync()).notifications.map((x) => x.title);
+  }
+  assert.ok(titles.includes('Later'), 'the scheduled notification was published');
+
+  await admin.deleteTemplate(tpl);
+
+  // Native app registration (the e2e Worker has a test FCM service account).
+  const token = `e2e${'x'.repeat(40)}:APA91b${'y'.repeat(100)}`;
+  const reg = await admin.registerDevice(token, [uniq('jsdev')], { platform: 'ios' });
+  assert.match(reg.id, /^ps_/);
+  assert.equal(await admin.unregisterDevice(token), true);
+  assert.equal((await admin.pushConfig()).fcm.enabled, true);
+});
