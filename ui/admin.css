@@ -1,0 +1,36 @@
+@import "tailwindcss";
+@source "../public/admin";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+[x-cloak] { display: none !important; }
+
+/* ── Quill editor ─────────────────────────────────── */
+.ql-toolbar.ql-snow { border-radius: 0.5rem 0.5rem 0 0; border-color: var(--color-gray-300); }
+.ql-container.ql-snow { border-radius: 0 0 0.5rem 0.5rem; border-color: var(--color-gray-300); font-family: inherit; font-size: 0.875rem; }
+.ql-container .ql-editor { min-height: 80px; max-height: 220px; overflow-y: auto; }
+.ql-editor.ql-blank::before { font-style: normal; color: var(--color-gray-400); }
+.dark .ql-toolbar.ql-snow { border-color: var(--color-gray-600); background: var(--color-gray-700); }
+.dark .ql-toolbar .ql-stroke { stroke: var(--color-gray-300); }
+.dark .ql-toolbar .ql-fill { fill: var(--color-gray-300); }
+.dark .ql-toolbar .ql-picker { color: var(--color-gray-300); }
+.dark .ql-toolbar .ql-picker-options { background: var(--color-gray-700); border-color: var(--color-gray-600); }
+.dark .ql-toolbar button:hover .ql-stroke,
+.dark .ql-toolbar .ql-active .ql-stroke { stroke: var(--color-indigo-400); }
+.dark .ql-container.ql-snow { border-color: var(--color-gray-600); background: var(--color-gray-700); color: var(--color-gray-100); }
+.dark .ql-editor.ql-blank::before { color: var(--color-gray-500); }
+.ql-container.ql-snow:focus-within { border-color: var(--color-indigo-500); box-shadow: 0 0 0 2px rgb(99 102 241 / 0.3); }
+
+/* ── Notification body (sanitized HTML) ───────────── */
+.notif-body img { max-width: 100%; height: auto; border-radius: 4px; margin: 4px 0; }
+.notif-body a { color: var(--color-indigo-500); text-decoration: underline; }
+.notif-body ul, .notif-body ol { padding-inline-start: 1.25rem; margin: 0.25rem 0; list-style: disc; }
+.notif-body ol { list-style: decimal; }
+.notif-body li[data-list="bullet"] { list-style-type: disc; }
+.notif-body li[data-list="ordered"] { list-style-type: decimal; }
+.notif-body strong, .notif-body b { font-weight: 600; }
+.notif-body em, .notif-body i { font-style: italic; }
+.notif-body .ql-align-right { text-align: right; }
+.notif-body .ql-align-center { text-align: center; }
+.notif-body .ql-direction-rtl { direction: rtl; }
+pre { white-space: pre-wrap; word-break: break-all; }

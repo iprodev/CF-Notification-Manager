@@ -1,0 +1,458 @@
+/* Notification Manager admin panel (Alpine.js component). */
+/* global DOMPurify, Quill */
+'use strict';
+
+var TOKEN_KEY = 'nm.session';
+var REFRESH_MS = 60000;
+var QUILL_TOOLBAR = [
+  ['bold', 'italic', 'underline'],
+  [{ list: 'ordered' }, { list: 'bullet' }],
+  [{ direction: 'rtl' }, { align: [] }],
+  ['link', 'clean'],
+];
+
+function storageGet(key) {
+  try { return sessionStorage.getItem(key); } catch (e) { return null; }
+}
+function storageSet(key, value) {
+  try {
+    if (value === null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, value);
+  } catch (e) { /* ignore */ }
+}
+
+// eslint-disable-next-line no-unused-vars
+function notifApp() {
+  return {
+    types: ['info', 'success', 'warning', 'error'],
+
+    authenticated: false,
+    authToken: null,
+    loginForm: { username: '', password: '' },
+    loginError: '',
+    loginLoading: false,
+
+    darkMode: document.documentElement.classList.contains('dark'),
+
+    channels: [],
+    selectedChannel: null,
+    notifications: [],
+    notifCursor: null,
+    notifHasMore: false,
+    expandedData: [],
+
+    filterType: '',
+    filterOrder: 'desc',
+    filterLimit: 20,
+
+    channelsLoading: false,
+    notifLoading: false,
+    submitLoading: false,
+    newChannelLoading: false,
+
+    showSend: false,
+    showNewChannel: false,
+    showEdit: false,
+
+    sendForm: { channels: '', all: false, title: '', type: 'info', ttl: '', url: '', data: '' },
+    newChannelForm: { name: '' },
+    editForm: { id: '', title: '', type: 'info', url: '', data: '' },
+
+    toasts: [],
+    deleteConfirm: {},
+    sendQuill: null,
+    editQuill: null,
+    _timer: null,
+
+    async init() {
+      var stored = storageGet(TOKEN_KEY);
+      if (stored) {
+        this.authToken = stored;
+        this.authenticated = true;
+        await this.afterLogin();
+      }
+      var self = this;
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible' && self.authenticated) self.loadChannels();
+      });
+    },
+
+    // ── HTTP ──────────────────────────────────────────────────────────────
+
+    async api(method, path, body) {
+      var headers = {};
+      if (this.authToken) headers.Authorization = 'Bearer ' + this.authToken;
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      var res = await fetch(path, { method: method, headers: headers, body: body === undefined ? undefined : JSON.stringify(body) });
+      var json = null;
+      try { json = await res.json(); } catch (e) { /* not JSON */ }
+      if (res.status === 401 && this.authenticated) {
+        this.endSession();
+        this.toast('Session expired. Please sign in again.', 'error');
+        throw new Error('unauthorized');
+      }
+      if (!json || !json.success) {
+        var message = json && json.error ? json.error.message : 'Request failed (HTTP ' + res.status + ')';
+        var err = new Error(message);
+        err.status = res.status;
+        throw err;
+      }
+      return json;
+    },
+
+    fail(e, fallback) {
+      if (e && e.message === 'unauthorized') return;
+      this.toast((e && e.message) || fallback, 'error');
+    },
+
+    // ── Auth ──────────────────────────────────────────────────────────────
+
+    async submitLogin() {
+      if (this.loginLoading) return;
+      this.loginLoading = true;
+      this.loginError = '';
+      try {
+        var json = await this.api('POST', '/auth/login', this.loginForm);
+        this.authToken = json.data.token;
+        storageSet(TOKEN_KEY, this.authToken);
+        this.authenticated = true;
+        this.loginForm = { username: '', password: '' };
+        await this.afterLogin();
+      } catch (e) {
+        this.loginError = (e && e.message) || 'Connection error. Please try again.';
+      } finally {
+        this.loginLoading = false;
+      }
+    },
+
+    async afterLogin() {
+      await this.loadChannels();
+      var self = this;
+      if (this._timer) clearInterval(this._timer);
+      this._timer = setInterval(function () {
+        if (document.visibilityState === 'visible') self.loadChannels();
+      }, REFRESH_MS);
+    },
+
+    async logout() {
+      try { await this.api('POST', '/auth/logout'); } catch (e) { /* ignore */ }
+      this.endSession();
+    },
+
+    endSession() {
+      storageSet(TOKEN_KEY, null);
+      this.authToken = null;
+      this.authenticated = false;
+      this.channels = [];
+      this.selectedChannel = null;
+      this.notifications = [];
+      if (this._timer) { clearInterval(this._timer); this._timer = null; }
+    },
+
+    toggleTheme() {
+      this.darkMode = !this.darkMode;
+      document.documentElement.classList.toggle('dark', this.darkMode);
+      try { localStorage.setItem('theme', this.darkMode ? 'dark' : 'light'); } catch (e) { /* ignore */ }
+    },
+
+    // ── Data ──────────────────────────────────────────────────────────────
+
+    currentChannel() {
+      var name = this.selectedChannel;
+      return this.channels.find(function (c) { return c.name === name; }) || null;
+    },
+
+    async loadChannels() {
+      if (this.channelsLoading) return;
+      this.channelsLoading = true;
+      try {
+        this.channels = (await this.api('GET', '/channels')).data;
+      } catch (e) {
+        this.fail(e, 'Failed to load channels');
+      } finally {
+        this.channelsLoading = false;
+      }
+    },
+
+    async selectChannel(name) {
+      this.selectedChannel = name;
+      this.filterType = '';
+      this.filterOrder = 'desc';
+      this.filterLimit = 20;
+      this.expandedData = [];
+      await this.reloadNotifications();
+    },
+
+    async reloadNotifications() {
+      this.notifCursor = null;
+      this.notifications = [];
+      await this.loadNotifications(false);
+    },
+
+    async loadNotifications(append) {
+      if (!this.selectedChannel) return;
+      this.notifLoading = true;
+      try {
+        var limit = Math.min(Math.max(parseInt(this.filterLimit, 10) || 20, 1), 100);
+        var params = new URLSearchParams({ limit: String(limit), order: this.filterOrder });
+        if (this.filterType) params.set('type', this.filterType);
+        if (append && this.notifCursor) params.set('cursor', this.notifCursor);
+        var json = await this.api('GET', '/notifications/' + encodeURIComponent(this.selectedChannel) + '?' + params);
+        this.notifications = append ? this.notifications.concat(json.data) : json.data;
+        this.notifCursor = json.meta.cursor || null;
+        this.notifHasMore = json.meta.hasMore;
+      } catch (e) {
+        this.fail(e, 'Failed to load notifications');
+      } finally {
+        this.notifLoading = false;
+      }
+    },
+
+    // ── Editors ───────────────────────────────────────────────────────────
+
+    makeQuill(id, placeholder) {
+      var el = document.getElementById(id);
+      if (!el || typeof Quill === 'undefined') return null;
+      return new Quill(el, { theme: 'snow', placeholder: placeholder, modules: { toolbar: QUILL_TOOLBAR } });
+    },
+
+    editorHtml(quill) {
+      if (!quill || quill.getText().trim() === '') return '';
+      // getSemanticHTML() turns every space into &nbsp;, which stops text from wrapping in clients.
+      return quill.getSemanticHTML().replace(/&nbsp;/g, ' ');
+    },
+
+    parseData(text) {
+      if (!text.trim()) return { ok: true, value: undefined };
+      try {
+        var value = JSON.parse(text);
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('not an object');
+        return { ok: true, value: value };
+      } catch (e) {
+        this.toast('Data must be a JSON object', 'error');
+        return { ok: false };
+      }
+    },
+
+    // ── Send ──────────────────────────────────────────────────────────────
+
+    openSendModal(channel) {
+      this.sendForm = { channels: channel || '', all: false, title: '', type: 'info', ttl: '', url: '', data: '' };
+      this.showSend = true;
+      var self = this;
+      this.$nextTick(function () {
+        if (!self.sendQuill) self.sendQuill = self.makeQuill('send-body-editor', 'Notification message…');
+        else self.sendQuill.setContents([]);
+      });
+    },
+
+    async submitSend() {
+      if (this.submitLoading) return;
+      var body = this.editorHtml(this.sendQuill);
+      if (!this.sendForm.title.trim()) return this.toast('Title is required', 'error');
+      if (!body) return this.toast('Body is required', 'error');
+      var data = this.parseData(this.sendForm.data);
+      if (!data.ok) return;
+
+      var channels = this.sendForm.channels.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+      if (!this.sendForm.all && channels.length === 0) return this.toast('Enter at least one channel, or tick "all channels"', 'error');
+
+      var payload = { title: this.sendForm.title, body: body, type: this.sendForm.type };
+      if (this.sendForm.all) payload.all = true;
+      else payload.channels = channels;
+      if (this.sendForm.ttl) payload.ttl = Number(this.sendForm.ttl);
+      if (this.sendForm.url.trim()) payload.url = this.sendForm.url.trim();
+      if (data.value !== undefined) payload.data = data.value;
+
+      this.submitLoading = true;
+      try {
+        var json = await this.api('POST', '/broadcast', payload);
+        this.toast('Sent to ' + json.data.sent + ' channel(s)');
+        this.showSend = false;
+        await this.loadChannels();
+        if (this.selectedChannel) await this.reloadNotifications();
+      } catch (e) {
+        this.fail(e, 'Failed to send notification');
+      } finally {
+        this.submitLoading = false;
+      }
+    },
+
+    // ── Channels ──────────────────────────────────────────────────────────
+
+    async submitNewChannel() {
+      if (this.newChannelLoading) return;
+      var name = this.newChannelForm.name.trim();
+      this.newChannelLoading = true;
+      try {
+        await this.api('POST', '/channels', { name: name });
+        this.toast('Channel "' + name + '" created');
+        this.showNewChannel = false;
+        this.newChannelForm = { name: '' };
+        await this.loadChannels();
+        await this.selectChannel(name);
+      } catch (e) {
+        this.fail(e, 'Failed to create channel');
+      } finally {
+        this.newChannelLoading = false;
+      }
+    },
+
+    confirmAction(key, action) {
+      if (this.deleteConfirm[key]) {
+        clearTimeout(this.deleteConfirm[key]);
+        delete this.deleteConfirm[key];
+        action();
+      } else {
+        var self = this;
+        this.deleteConfirm[key] = setTimeout(function () { delete self.deleteConfirm[key]; }, 3000);
+      }
+    },
+
+    async deleteNotifAction(id) {
+      try {
+        await this.api('DELETE', '/notifications/' + encodeURIComponent(this.selectedChannel) + '/' + encodeURIComponent(id));
+        this.notifications = this.notifications.filter(function (n) { return n.id !== id; });
+        this.toast('Notification deleted');
+        await this.loadChannels();
+      } catch (e) {
+        this.fail(e, 'Failed to delete notification');
+      }
+    },
+
+    async clearChannelAction() {
+      try {
+        var json = await this.api('DELETE', '/notifications/' + encodeURIComponent(this.selectedChannel));
+        this.notifications = [];
+        this.notifCursor = null;
+        this.notifHasMore = false;
+        this.toast('Cleared ' + json.data.deleted + ' notification(s)');
+        await this.loadChannels();
+      } catch (e) {
+        this.fail(e, 'Failed to clear channel');
+      }
+    },
+
+    async deleteChannelAction(name) {
+      try {
+        await this.api('DELETE', '/channels/' + encodeURIComponent(name));
+        if (this.selectedChannel === name) this.selectedChannel = null;
+        this.toast('Channel "' + name + '" deleted');
+        await this.loadChannels();
+      } catch (e) {
+        this.fail(e, 'Failed to delete channel');
+      }
+    },
+
+    // ── Edit ──────────────────────────────────────────────────────────────
+
+    openEditModal(notif) {
+      this.editForm = {
+        id: notif.id,
+        title: notif.title,
+        type: notif.type,
+        url: notif.url || '',
+        data: notif.data ? JSON.stringify(notif.data, null, 2) : '',
+      };
+      this.showEdit = true;
+      var self = this;
+      this.$nextTick(function () {
+        if (!self.editQuill) self.editQuill = self.makeQuill('edit-body-editor', '');
+        if (self.editQuill) {
+          self.editQuill.setContents([]);
+          self.editQuill.clipboard.dangerouslyPasteHTML(self.safeHtml(notif.body || ''));
+        }
+      });
+    },
+
+    async submitEdit() {
+      if (this.submitLoading) return;
+      var body = this.editorHtml(this.editQuill);
+      if (!this.editForm.title.trim()) return this.toast('Title is required', 'error');
+      if (!body) return this.toast('Body is required', 'error');
+      var data = this.parseData(this.editForm.data);
+      if (!data.ok) return;
+
+      var payload = {
+        title: this.editForm.title,
+        body: body,
+        type: this.editForm.type,
+        url: this.editForm.url.trim() ? this.editForm.url.trim() : null,
+        data: data.value === undefined ? null : data.value,
+      };
+
+      this.submitLoading = true;
+      try {
+        var json = await this.api(
+          'PATCH',
+          '/notifications/' + encodeURIComponent(this.selectedChannel) + '/' + encodeURIComponent(this.editForm.id),
+          payload,
+        );
+        var updated = json.data;
+        this.notifications = this.notifications.map(function (n) { return n.id === updated.id ? updated : n; });
+        this.toast('Notification updated');
+        this.showEdit = false;
+        await this.loadChannels();
+      } catch (e) {
+        this.fail(e, 'Failed to update notification');
+      } finally {
+        this.submitLoading = false;
+      }
+    },
+
+    // ── View helpers ──────────────────────────────────────────────────────
+
+    /** Bodies are sanitized by the server; DOMPurify is a second layer in the browser. */
+    safeHtml(html) {
+      if (typeof DOMPurify === 'undefined') return '';
+      return DOMPurify.sanitize(html || '', { ADD_ATTR: ['target'], FORBID_TAGS: ['style', 'form'] });
+    },
+
+    toggleData(id) {
+      var idx = this.expandedData.indexOf(id);
+      if (idx >= 0) this.expandedData.splice(idx, 1);
+      else this.expandedData.push(id);
+    },
+
+    toast(message, type) {
+      var id = Date.now() + Math.random();
+      this.toasts.push({ id: id, message: message, type: type || 'success' });
+      var self = this;
+      setTimeout(function () {
+        self.toasts = self.toasts.filter(function (x) { return x.id !== id; });
+      }, 4000);
+    },
+
+    relativeTime(ts) {
+      var secs = Math.floor((Date.now() - ts) / 1000);
+      if (secs < 60) return 'just now';
+      var mins = Math.floor(secs / 60);
+      if (mins < 60) return mins + 'm ago';
+      var hours = Math.floor(mins / 60);
+      if (hours < 24) return hours + 'h ago';
+      return Math.floor(hours / 24) + 'd ago';
+    },
+
+    relativeExpiry(ts) {
+      var diff = ts - Date.now();
+      if (diff <= 0) return 'now';
+      var secs = Math.floor(diff / 1000);
+      if (secs < 60) return 'in ' + secs + 's';
+      var mins = Math.floor(secs / 60);
+      if (mins < 60) return 'in ' + mins + 'm';
+      var hours = Math.floor(mins / 60);
+      if (hours < 24) return 'in ' + hours + 'h';
+      return 'in ' + Math.floor(hours / 24) + 'd';
+    },
+
+    typeBadgeClass(type) {
+      var map = {
+        info: 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400',
+        success: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
+        warning: 'bg-yellow-100 dark:bg-yellow-900/30 text-yellow-700 dark:text-yellow-400',
+        error: 'bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400',
+      };
+      return map[type] || 'bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300';
+    },
+  };
+}

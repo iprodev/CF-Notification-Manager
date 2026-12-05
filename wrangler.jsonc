@@ -1,0 +1,38 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cf-notification-manager",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+
+  // Static files (admin panel, docs, llms.txt, openapi.json) are served
+  // without invoking the Worker, so they never count against request limits.
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  },
+
+  // A single SQLite-backed Durable Object holds all channels and notifications.
+  "durable_objects": {
+    "bindings": [{ "name": "HUB", "class_name": "NotificationHub" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["NotificationHub"] }],
+
+  // Runs before `wrangler dev` and `wrangler deploy`.
+  "build": { "command": "npm run build" },
+
+  // Non-secret settings. Set secrets with `wrangler secret put UI_PASSWORD`
+  // and `wrangler secret put API_KEY` (or GitHub Actions, see README).
+  "vars": {
+    "UI_USERNAME": "admin",
+    "MAX_NOTIFICATIONS_PER_CHANNEL": "1000",
+    "DEFAULT_TTL_SECONDS": "604800",
+    "MAX_TTL_SECONDS": "2592000",
+    "SESSION_TTL_SECONDS": "43200",
+    "MIN_POLL_INTERVAL_SECONDS": "60",
+    "PUBLIC_RATE_LIMIT_PER_MINUTE": "120",
+    "ADMIN_CORS_ORIGINS": ""
+  }
+}

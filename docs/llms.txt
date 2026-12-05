@@ -1,0 +1,26 @@
+# Notification Manager API
+
+> Self-hosted notification API on Cloudflare Workers. Owners publish notifications to named channels with an API key; websites, apps, WordPress plugins and AI agents read channels without credentials and stay in sync with one incremental request (GET /feed).
+
+Base URL: the origin you fetched this file from (written as {BASE_URL} below). All responses are JSON: `{"success": true, "data": ..., "meta": ...}` or `{"success": false, "error": {"code", "message", "details"}}`.
+
+## Essentials
+
+- Publish: `POST {BASE_URL}/notify` with headers `Authorization: Bearer <API_KEY>`, `Content-Type: application/json`, and `Idempotency-Key: <unique event id>`. Body: `{"channel": "my-shop", "title": "...", "body": "...", "format": "text", "type": "info|success|warning|error", "url"?: "https://...", "data"?: {...}, "ttl"?: seconds >= 60}`. Unknown fields are rejected.
+- Several channels: `POST {BASE_URL}/broadcast` with `"channels": [...]` (max 50) or `"all": true`.
+- Read and sync: `GET {BASE_URL}/feed?channels=a,b&since=<cursor>` (no auth). Store `meta.cursor` and send it as `since` next time. Apply `data.cleared`, then `data.deleted`, then `data.items` (upsert by id). If `meta.reset` is true, drop local data and use `items` as a fresh snapshot.
+- Rate: wait `meta.pollAfter` seconds (default 60) between calls; call again immediately only while `meta.hasMore` is true. On 429 wait `Retry-After` seconds. On 5xx back off exponentially. The whole service has about 100,000 requests per day on the free plan, shared by every client.
+- Content: `body` is sanitized HTML; `bodyText` is plain text — use it for prompts, logs and push messages.
+- Errors: on 400 read `error.details` and fix the request; do not retry unchanged.
+- Privacy: channels are readable by anyone who knows the name. Never send secrets or personal data.
+
+## Docs
+
+- [Full documentation as Markdown](/llms-full.txt): concepts, efficient polling, data model, errors, limits and a generated API reference.
+- [OpenAPI 3.1 spec](/openapi.json): exact request and response schemas.
+- [Human-readable docs](/docs/)
+
+## Optional
+
+- [Admin panel](/admin/): web UI for the owner.
+- [Source code](https://github.com/iprodev/CF-Notification-Manager)

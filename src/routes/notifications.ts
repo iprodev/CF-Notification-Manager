@@ -1,146 +1,100 @@
 import { Hono } from 'hono';
-import type { Env } from '../types';
-import { channelParamSchema, listQuerySchema, patchNotificationSchema } from '../lib/schema';
-import { success, error } from '../lib/response';
-import { isAuthorized } from '../lib/auth';
-import {
-  getNotification,
-  listNotifications,
-  updateNotification,
-  deleteNotification,
-  deleteAllForChannel,
-  getChannel,
-} from '../lib/kv';
+import { hub, type AppEnv } from '../context';
+import { requireAuth } from '../lib/auth';
+import { decodeCursor, encodeCursor } from '../lib/cursor';
+import { ApiError, ok, readJson, validationError } from '../lib/http';
+import { prepareBody } from '../lib/sanitize';
+import { feedQuerySchema, idSchema, listQuerySchema, patchSchema } from '../lib/schemas';
+import type { JsonObject, NotificationPatch } from '../types';
+import { parseChannel } from './channels';
 
-export const notificationsRouter = new Hono<{ Bindings: Env }>();
+export const notificationRoutes = new Hono<AppEnv>();
 
-// GET /notifications/:channel/:id  (must be registered before /:channel)
-notificationsRouter.get('/notifications/:channel/:id', async (c) => {
-  try {
-    const channelResult = channelParamSchema.safeParse(c.req.param('channel'));
-    if (!channelResult.success) {
-      return error(c, 400, 'INVALID_CHANNEL', 'Invalid channel name');
-    }
-    const channel = channelResult.data;
-    const id = c.req.param('id');
+function parseId(raw: string | undefined): string {
+  const parsed = idSchema.safeParse(raw);
+  if (!parsed.success) throw new ApiError(404, 'NOT_FOUND', 'Notification not found');
+  return parsed.data;
+}
 
-    const notif = await getNotification(c.env.NOTIFICATIONS_KV, channel, id);
-    if (!notif) return error(c, 404, 'NOT_FOUND', 'Notification not found');
+// ─── Public reads ─────────────────────────────────────────────────────────────
 
-    return success(c, notif);
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
-  }
+notificationRoutes.get('/feed', async (c) => {
+  const parsed = feedQuerySchema.safeParse(c.req.query());
+  if (!parsed.success) throw validationError(parsed.error, 'INVALID_QUERY');
+  const { channels, since, limit } = parsed.data;
+  const cfg = c.get('cfg');
+
+  const result = await hub(c.env).feed(channels, since ?? null, limit);
+  return ok(c, { items: result.items, deleted: result.deleted, cleared: result.cleared }, 200, {
+    cursor: String(result.cursor),
+    hasMore: result.hasMore,
+    reset: result.reset,
+    missing: result.missing,
+    pollAfter: result.hasMore ? 0 : cfg.minPollIntervalSeconds,
+  });
 });
 
-// GET /notifications/:channel
-notificationsRouter.get('/notifications/:channel', async (c) => {
-  try {
-    const channelResult = channelParamSchema.safeParse(c.req.param('channel'));
-    if (!channelResult.success) {
-      return error(c, 400, 'INVALID_CHANNEL', 'Invalid channel name');
-    }
-    const channel = channelResult.data;
+notificationRoutes.get('/notifications/:channel', async (c) => {
+  const channel = parseChannel(c.req.param('channel'));
+  const parsed = listQuerySchema.safeParse(c.req.query());
+  if (!parsed.success) throw validationError(parsed.error, 'INVALID_QUERY');
+  const { type, limit, order, cursor } = parsed.data;
+  const after = cursor ? decodeCursor(cursor, order, type) : undefined;
 
-    const ch = await getChannel(c.env.NOTIFICATIONS_KV, channel);
-    if (!ch) return error(c, 404, 'NOT_FOUND', `Channel '${channel}' not found`);
+  const result = await hub(c.env).listNotifications(channel, { type, limit, order, after });
+  if (!result) throw new ApiError(404, 'NOT_FOUND', `Channel '${channel}' not found`);
 
-    const queryResult = listQuerySchema.safeParse(c.req.query());
-    if (!queryResult.success) {
-      return error(c, 400, 'INVALID_BODY', queryResult.error.errors[0]?.message ?? 'Invalid query params');
-    }
-
-    const opts = queryResult.data;
-    const result = await listNotifications(c.env.NOTIFICATIONS_KV, channel, {
-      type: opts.type,
-      limit: opts.limit,
-      cursor: opts.cursor,
-      order: opts.order,
-    });
-
-    return success(c, result.items, 200, {
-      count: result.items.length,
-      cursor: result.cursor,
-      hasMore: result.hasMore,
-    });
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
-  }
+  return ok(c, result.items, 200, {
+    count: result.items.length,
+    cursor: result.next ? encodeCursor(result.next, order, type) : undefined,
+    hasMore: result.hasMore,
+  });
 });
 
-// PATCH /notifications/:channel/:id
-notificationsRouter.patch('/notifications/:channel/:id', async (c) => {
-  if (!isAuthorized(c)) return error(c, 401, 'UNAUTHORIZED', 'Authentication required');
-  try {
-    const channelResult = channelParamSchema.safeParse(c.req.param('channel'));
-    if (!channelResult.success) {
-      return error(c, 400, 'INVALID_CHANNEL', 'Invalid channel name');
-    }
-    const channel = channelResult.data;
-    const id = c.req.param('id');
-
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return error(c, 400, 'INVALID_BODY', 'Request body must be valid JSON');
-    }
-
-    const parsed = patchNotificationSchema.safeParse(body);
-    if (!parsed.success) {
-      return error(c, 400, 'INVALID_BODY', parsed.error.errors[0]?.message ?? 'Invalid request body');
-    }
-
-    const notif = await updateNotification(c.env.NOTIFICATIONS_KV, channel, id, parsed.data);
-    if (!notif) return error(c, 404, 'NOT_FOUND', 'Notification not found');
-
-    return success(c, notif);
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
-  }
+notificationRoutes.get('/notifications/:channel/:id', async (c) => {
+  const channel = parseChannel(c.req.param('channel'));
+  const id = parseId(c.req.param('id'));
+  const notif = await hub(c.env).getNotification(channel, id);
+  if (!notif) throw new ApiError(404, 'NOT_FOUND', 'Notification not found');
+  return ok(c, notif);
 });
 
-// DELETE /notifications/:channel/:id  (must be registered before /:channel)
-notificationsRouter.delete('/notifications/:channel/:id', async (c) => {
-  if (!isAuthorized(c)) return error(c, 401, 'UNAUTHORIZED', 'Authentication required');
-  try {
-    const channelResult = channelParamSchema.safeParse(c.req.param('channel'));
-    if (!channelResult.success) {
-      return error(c, 400, 'INVALID_CHANNEL', 'Invalid channel name');
+// ─── Authenticated writes ─────────────────────────────────────────────────────
+
+notificationRoutes.patch('/notifications/:channel/:id', requireAuth, async (c) => {
+  const channel = parseChannel(c.req.param('channel'));
+  const id = parseId(c.req.param('id'));
+  const parsed = patchSchema.safeParse(await readJson(c));
+  if (!parsed.success) throw validationError(parsed.error);
+  const { format, body, data, ...rest } = parsed.data;
+
+  const patch: NotificationPatch = { ...rest };
+  if (data !== undefined) patch.data = data as JsonObject | null;
+  if (body !== undefined) {
+    const prepared = await prepareBody(body, format ?? 'html');
+    if (!prepared.bodyText && !/<img\b/i.test(prepared.body)) {
+      throw new ApiError(400, 'INVALID_BODY', 'body: has no visible content after removing unsafe HTML');
     }
-    const channel = channelResult.data;
-    const id = c.req.param('id');
-
-    const deleted = await deleteNotification(c.env.NOTIFICATIONS_KV, channel, id);
-    if (!deleted) return error(c, 404, 'NOT_FOUND', 'Notification not found');
-
-    return success(c, { deleted: true });
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
+    patch.body = prepared.body;
+    patch.bodyText = prepared.bodyText;
   }
+
+  const notif = await hub(c.env).updateNotification(channel, id, patch);
+  if (!notif) throw new ApiError(404, 'NOT_FOUND', 'Notification not found');
+  return ok(c, notif);
 });
 
-// DELETE /notifications/:channel
-notificationsRouter.delete('/notifications/:channel', async (c) => {
-  if (!isAuthorized(c)) return error(c, 401, 'UNAUTHORIZED', 'Authentication required');
-  try {
-    const channelResult = channelParamSchema.safeParse(c.req.param('channel'));
-    if (!channelResult.success) {
-      return error(c, 400, 'INVALID_CHANNEL', 'Invalid channel name');
-    }
-    const channel = channelResult.data;
+notificationRoutes.delete('/notifications/:channel/:id', requireAuth, async (c) => {
+  const channel = parseChannel(c.req.param('channel'));
+  const id = parseId(c.req.param('id'));
+  const deleted = await hub(c.env).deleteNotification(channel, id);
+  if (!deleted) throw new ApiError(404, 'NOT_FOUND', 'Notification not found');
+  return ok(c, { deleted: true });
+});
 
-    const ch = await getChannel(c.env.NOTIFICATIONS_KV, channel);
-    if (!ch) return error(c, 404, 'NOT_FOUND', `Channel '${channel}' not found`);
-
-    const deleted = await deleteAllForChannel(c.env.NOTIFICATIONS_KV, channel);
-    return success(c, { deleted });
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
-  }
+notificationRoutes.delete('/notifications/:channel', requireAuth, async (c) => {
+  const channel = parseChannel(c.req.param('channel'));
+  const deleted = await hub(c.env).clearChannel(channel);
+  if (deleted === null) throw new ApiError(404, 'NOT_FOUND', `Channel '${channel}' not found`);
+  return ok(c, { deleted });
 });

@@ -1,94 +1,39 @@
 import { Hono } from 'hono';
-import type { Env } from '../types';
-import { channelParamSchema, createChannelSchema } from '../lib/schema';
-import { success, error } from '../lib/response';
-import { getChannel, listChannels, deleteChannel, getChannelStats, upsertChannel } from '../lib/kv';
-import { isAuthorized } from '../lib/auth';
+import { hub, type AppEnv } from '../context';
+import { requireAuth } from '../lib/auth';
+import { ApiError, ok, readJson, validationError } from '../lib/http';
+import { channelName, createChannelSchema } from '../lib/schemas';
 
-export const channelsRouter = new Hono<{ Bindings: Env }>();
+export const channelRoutes = new Hono<AppEnv>();
 
-// GET /channels — protected
-channelsRouter.get('/channels', async (c) => {
-  if (!isAuthorized(c)) return error(c, 401, 'UNAUTHORIZED', 'Authentication required');
-  try {
-    const channels = await listChannels(c.env.NOTIFICATIONS_KV);
+export function parseChannel(raw: string | undefined): string {
+  const parsed = channelName.safeParse(raw);
+  if (!parsed.success)
+    throw new ApiError(400, 'INVALID_CHANNEL', `channel: ${parsed.error.issues[0]?.message ?? 'invalid'}`);
+  return parsed.data;
+}
 
-    const channelsWithStats = await Promise.all(
-      channels.map(async (ch) => {
-        const stats = await getChannelStats(c.env.NOTIFICATIONS_KV, ch.name);
-        return { ...ch, stats };
-      }),
-    );
-
-    return success(c, channelsWithStats);
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
-  }
+channelRoutes.get('/channels', requireAuth, async (c) => {
+  return ok(c, await hub(c.env).listChannels());
 });
 
-// GET /channels/:channel/stats — protected
-channelsRouter.get('/channels/:channel/stats', async (c) => {
-  if (!isAuthorized(c)) return error(c, 401, 'UNAUTHORIZED', 'Authentication required');
-  try {
-    const channelResult = channelParamSchema.safeParse(c.req.param('channel'));
-    if (!channelResult.success) {
-      return error(c, 400, 'INVALID_CHANNEL', 'Invalid channel name');
-    }
-    const channel = channelResult.data;
-
-    const ch = await getChannel(c.env.NOTIFICATIONS_KV, channel);
-    if (!ch) return error(c, 404, 'NOT_FOUND', `Channel '${channel}' not found`);
-
-    const stats = await getChannelStats(c.env.NOTIFICATIONS_KV, channel);
-    return success(c, { channel, ...stats });
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
-  }
+channelRoutes.post('/channels', requireAuth, async (c) => {
+  const parsed = createChannelSchema.safeParse(await readJson(c));
+  if (!parsed.success) throw validationError(parsed.error);
+  const { channel, created } = await hub(c.env).createChannel(parsed.data.name);
+  return ok(c, channel, created ? 201 : 200, { created });
 });
 
-// DELETE /channels/:channel — protected
-channelsRouter.delete('/channels/:channel', async (c) => {
-  if (!isAuthorized(c)) return error(c, 401, 'UNAUTHORIZED', 'Authentication required');
-  try {
-    const channelResult = channelParamSchema.safeParse(c.req.param('channel'));
-    if (!channelResult.success) {
-      return error(c, 400, 'INVALID_CHANNEL', 'Invalid channel name');
-    }
-    const channel = channelResult.data;
-
-    const ch = await getChannel(c.env.NOTIFICATIONS_KV, channel);
-    if (!ch) return error(c, 404, 'NOT_FOUND', `Channel '${channel}' not found`);
-
-    const notificationsRemoved = await deleteChannel(c.env.NOTIFICATIONS_KV, channel);
-    return success(c, { deleted: true, notificationsRemoved });
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
-  }
+channelRoutes.get('/channels/:channel/stats', requireAuth, async (c) => {
+  const name = parseChannel(c.req.param('channel'));
+  const ch = await hub(c.env).getChannel(name);
+  if (!ch) throw new ApiError(404, 'NOT_FOUND', `Channel '${name}' not found`);
+  return ok(c, { channel: name, ...ch.stats });
 });
 
-// POST /channels — protected; explicitly create a channel
-channelsRouter.post('/channels', async (c) => {
-  if (!isAuthorized(c)) return error(c, 401, 'UNAUTHORIZED', 'Authentication required');
-  let body: unknown;
-  try {
-    body = await c.req.json();
-  } catch {
-    return error(c, 400, 'INVALID_BODY', 'Request body must be valid JSON');
-  }
-
-  const parsed = createChannelSchema.safeParse(body);
-  if (!parsed.success) {
-    return error(c, 400, 'INVALID_CHANNEL', 'Invalid channel name: must be lowercase alphanumeric with hyphens');
-  }
-
-  try {
-    const channel = await upsertChannel(c.env.NOTIFICATIONS_KV, parsed.data.name);
-    return success(c, channel, 201);
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
-  }
+channelRoutes.delete('/channels/:channel', requireAuth, async (c) => {
+  const name = parseChannel(c.req.param('channel'));
+  const removed = await hub(c.env).deleteChannel(name);
+  if (removed === null) throw new ApiError(404, 'NOT_FOUND', `Channel '${name}' not found`);
+  return ok(c, { deleted: true, notificationsRemoved: removed });
 });

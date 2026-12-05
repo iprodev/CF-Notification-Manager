@@ -1,129 +1,99 @@
 import { Hono } from 'hono';
-import type { Env, Notification } from '../types';
-import { notifySchema, broadcastSchema } from '../lib/schema';
-import { success, error } from '../lib/response';
-import { isAuthorized } from '../lib/auth';
-import {
-  saveNotification,
-  upsertChannel,
-  incrementChannelCounter,
-  enforceChannelLimit,
-  listChannels,
-} from '../lib/kv';
+import { hub, type AppContext, type AppEnv } from '../context';
+import { requireAuth } from '../lib/auth';
+import { canonicalJson, sha256Hex } from '../lib/crypto';
+import { ApiError, ok, readJson, validationError } from '../lib/http';
+import { prepareBody } from '../lib/sanitize';
+import { broadcastSchema, idempotencyKeySchema, notifySchema } from '../lib/schemas';
+import type { JsonObject, NotificationContent, PublishRequest } from '../types';
 
-export const notifyRouter = new Hono<{ Bindings: Env }>();
+export const notifyRoutes = new Hono<AppEnv>();
 
-notifyRouter.post('/notify', async (c) => {
-  if (!isAuthorized(c)) return error(c, 401, 'UNAUTHORIZED', 'Authentication required');
-  try {
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return error(c, 400, 'INVALID_BODY', 'Request body must be valid JSON');
-    }
+interface ContentInput {
+  title: string;
+  body: string;
+  format: 'html' | 'text';
+  type: NotificationContent['type'];
+  url?: string;
+  data?: Record<string, unknown>;
+  ttl?: number;
+}
 
-    const parsed = notifySchema.safeParse(body);
-    if (!parsed.success) {
-      const isChannelError = parsed.error.errors.some((e) => e.path[0] === 'channel');
-      if (isChannelError) {
-        return error(c, 400, 'INVALID_CHANNEL', 'Invalid channel name: must be lowercase alphanumeric with hyphens');
-      }
-      return error(c, 400, 'INVALID_BODY', parsed.error.errors[0]?.message ?? 'Invalid request body');
-    }
-
-    const data = parsed.data;
-    const defaultTtl = parseInt(c.env.DEFAULT_TTL_SECONDS, 10);
-    const maxTtl = parseInt(c.env.MAX_TTL_SECONDS, 10);
-    const maxPerChannel = parseInt(c.env.MAX_NOTIFICATIONS_PER_CHANNEL, 10);
-    const ttlSeconds = Math.min(data.ttl ?? defaultTtl, maxTtl);
-
-    const now = Date.now();
-    const notif: Notification = {
-      id: crypto.randomUUID(),
-      channel: data.channel,
-      title: data.title,
-      body: data.body,
-      type: data.type,
-      createdAt: now,
-      expiresAt: now + ttlSeconds * 1000,
-    };
-    if (data.data !== undefined) notif.data = data.data;
-
-    await upsertChannel(c.env.NOTIFICATIONS_KV, data.channel);
-    await saveNotification(c.env.NOTIFICATIONS_KV, notif, ttlSeconds);
-    await incrementChannelCounter(c.env.NOTIFICATIONS_KV, data.channel);
-    await enforceChannelLimit(c.env.NOTIFICATIONS_KV, data.channel, maxPerChannel);
-
-    return success(c, notif, 201);
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
+export async function buildContent(input: ContentInput): Promise<NotificationContent> {
+  const { body, bodyText } = await prepareBody(input.body, input.format);
+  if (!bodyText && !/<img\b/i.test(body)) {
+    throw new ApiError(400, 'INVALID_BODY', 'body: has no visible content after removing unsafe HTML', [
+      { path: 'body', message: 'has no visible content after removing unsafe HTML' },
+    ]);
   }
+  const content: NotificationContent = { title: input.title, body, bodyText, type: input.type };
+  if (input.url !== undefined) content.url = input.url;
+  if (input.data !== undefined) content.data = input.data as JsonObject;
+  return content;
+}
+
+async function idempotency(c: AppContext, route: string, payload: unknown): Promise<PublishRequest['idempotency']> {
+  const raw = c.req.header('idempotency-key');
+  if (raw === undefined) return undefined;
+  const parsed = idempotencyKeySchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new ApiError(400, 'INVALID_BODY', `Idempotency-Key header: ${parsed.error.issues[0]?.message ?? 'invalid'}`);
+  }
+  return {
+    key: `${route}:${parsed.data}`,
+    fingerprint: await sha256Hex(canonicalJson(payload)),
+  };
+}
+
+async function publish(c: AppContext, route: string, channels: string[], input: ContentInput, payload: unknown) {
+  const cfg = c.get('cfg');
+  const request: PublishRequest = {
+    channels,
+    content: await buildContent(input),
+    ttlSeconds: Math.min(input.ttl ?? cfg.defaultTtlSeconds, cfg.maxTtlSeconds),
+    maxPerChannel: cfg.maxPerChannel,
+    idempotency: await idempotency(c, route, payload),
+  };
+  const result = await hub(c.env).publish(request);
+  if (!result.ok) {
+    throw new ApiError(
+      409,
+      'IDEMPOTENCY_CONFLICT',
+      'This Idempotency-Key was already used with a different request body (keys are kept for 24 hours)',
+    );
+  }
+  if (result.replayed) c.header('Idempotency-Replayed', 'true');
+  return result;
+}
+
+notifyRoutes.post('/notify', requireAuth, async (c) => {
+  const json = await readJson(c);
+  const parsed = notifySchema.safeParse(json);
+  if (!parsed.success) throw validationError(parsed.error);
+  const { channel, ...input } = parsed.data;
+
+  const result = await publish(c, 'notify', [channel], input, json);
+  return ok(c, result.notifications[0], result.replayed ? 200 : 201);
 });
 
-notifyRouter.post('/broadcast', async (c) => {
-  if (!isAuthorized(c)) return error(c, 401, 'UNAUTHORIZED', 'Authentication required');
-  try {
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return error(c, 400, 'INVALID_BODY', 'Request body must be valid JSON');
-    }
+notifyRoutes.post('/broadcast', requireAuth, async (c) => {
+  const json = await readJson(c);
+  const parsed = broadcastSchema.safeParse(json);
+  if (!parsed.success) throw validationError(parsed.error);
+  const { channels, all, ...input } = parsed.data;
 
-    const parsed = broadcastSchema.safeParse(body);
-    if (!parsed.success) {
-      const isChannelError = parsed.error.errors.some((e) => e.path[0] === 'channels');
-      if (isChannelError) {
-        return error(c, 400, 'INVALID_CHANNEL', 'Invalid channel name: must be lowercase alphanumeric with hyphens');
-      }
-      return error(c, 400, 'INVALID_BODY', parsed.error.errors[0]?.message ?? 'Invalid request body');
-    }
-
-    const data = parsed.data;
-    const defaultTtl = parseInt(c.env.DEFAULT_TTL_SECONDS, 10);
-    const maxTtl = parseInt(c.env.MAX_TTL_SECONDS, 10);
-    const maxPerChannel = parseInt(c.env.MAX_NOTIFICATIONS_PER_CHANNEL, 10);
-    const ttlSeconds = Math.min(data.ttl ?? defaultTtl, maxTtl);
-
-    // Determine target channels
-    let targetChannels: string[];
-    if (!data.channels || data.channels.length === 0) {
-      const allChannels = await listChannels(c.env.NOTIFICATIONS_KV);
-      targetChannels = allChannels.map((ch) => ch.name);
-    } else {
-      targetChannels = data.channels;
-    }
-
-    if (targetChannels.length === 0) {
-      return success(c, { sent: 0, channels: [] as string[] });
-    }
-
-    await Promise.all(
-      targetChannels.map(async (channel) => {
-        const now = Date.now();
-        const notif: Notification = {
-          id: crypto.randomUUID(),
-          channel,
-          title: data.title,
-          body: data.body,
-          type: data.type,
-          createdAt: now,
-          expiresAt: now + ttlSeconds * 1000,
-        };
-        if (data.data !== undefined) notif.data = data.data;
-
-        await upsertChannel(c.env.NOTIFICATIONS_KV, channel);
-        await saveNotification(c.env.NOTIFICATIONS_KV, notif, ttlSeconds);
-        await incrementChannelCounter(c.env.NOTIFICATIONS_KV, channel);
-        await enforceChannelLimit(c.env.NOTIFICATIONS_KV, channel, maxPerChannel);
-      }),
-    );
-
-    return success(c, { sent: targetChannels.length, channels: targetChannels });
-  } catch (err) {
-    console.error(err);
-    return error(c, 500, 'INTERNAL_ERROR', 'An unexpected error occurred');
+  let targets: string[];
+  if (all) {
+    targets = (await hub(c.env).listChannels()).map((ch) => ch.name);
+    if (targets.length === 0) return ok(c, { sent: 0, channels: [], notifications: [] });
+  } else {
+    targets = [...new Set(channels ?? [])];
   }
+
+  const result = await publish(c, 'broadcast', targets, input, json);
+  return ok(c, {
+    sent: result.notifications.length,
+    channels: result.notifications.map((n) => n.channel),
+    notifications: result.notifications.map((n) => ({ channel: n.channel, id: n.id })),
+  });
 });
