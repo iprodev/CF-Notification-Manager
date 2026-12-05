@@ -1,7 +1,7 @@
 // End-to-end tests against a running Worker: NM_BASE_URL and NM_API_KEY (see sdk/e2e/run.sh).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FeedSync, NotificationAPIError, NotificationClient } from '../NotificationClient.js';
+import { FeedSync, NotificationAPIError, NotificationClient, verifyWebhook } from '../NotificationClient.js';
 
 const BASE = process.env.NM_BASE_URL;
 const KEY = process.env.NM_API_KEY;
@@ -262,4 +262,40 @@ test('templates, scheduling and devices', { skip: !BASE }, async () => {
   assert.match(reg.id, /^ps_/);
   assert.equal(await admin.unregisterDevice(token), true);
   assert.equal((await admin.pushConfig()).fcm.enabled, true);
+});
+
+test('verifyWebhook checks the signature and the age', async () => {
+  const body = '{"event":"webhook.test","webhookId":"wh_1"}';
+  const sig = 'v1=1cd7bd9cb356ca83c08e98a2ff35196fc27ee87515a54432941cf5c4f20e461f';
+  assert.equal(await verifyWebhook('whsec_test-secret', body, '1700000000', sig, { toleranceSeconds: 0 }), true);
+  assert.equal(await verifyWebhook('whsec_test-secret', body + ' ', '1700000000', sig, { toleranceSeconds: 0 }), false);
+  assert.equal(await verifyWebhook('whsec_other', body, '1700000000', sig, { toleranceSeconds: 0 }), false);
+  assert.equal(await verifyWebhook('whsec_test-secret', body, '1700000000', sig), false); // too old
+  assert.equal(await verifyWebhook('whsec_test-secret', body, null, sig, { toleranceSeconds: 0 }), false);
+});
+
+test('delivery reports, opens and webhooks', { skip: !BASE }, async () => {
+  const admin = new NotificationClient(BASE, { apiKey: KEY });
+  const reader = new NotificationClient(BASE);
+  const ch = uniq('js');
+  const n = await admin.notify({ channel: ch, title: 'Report', body: 'Body', format: 'text' });
+  await reader.reportOpened(ch, n.id);
+  await reader.reportOpened(ch, n.id, { source: 'fcm' });
+  const report = await admin.getDelivery(ch, n.id);
+  assert.equal(report.notificationId, n.id);
+  assert.equal(report.totals.opened, 2);
+  assert.equal(report.transports.fcm.opened, 1);
+  await assert.rejects(reader.getDelivery(ch, n.id), (e) => e.code === 'UNAUTHORIZED');
+
+  const hook = await admin.createWebhook({ name: 'js', kind: 'json', url: 'https://hooks.example.org/js', channels: [ch] });
+  assert.match(hook.secret, /^whsec_/);
+  assert.ok((await admin.listWebhooks()).some((w) => w.id === hook.id));
+  const updated = await admin.updateWebhook(hook.id, { types: ['error'], rotateSecret: true });
+  assert.deepEqual(updated.types, ['error']);
+  assert.notEqual(updated.secret, hook.secret);
+  assert.equal((await admin.getWebhook(hook.id)).name, 'js');
+  const tested = await admin.testWebhook(hook.id);
+  assert.equal(typeof tested.delivered, 'boolean');
+  await admin.deleteWebhook(hook.id);
+  await assert.rejects(admin.getWebhook(hook.id), (e) => e.code === 'NOT_FOUND');
 });

@@ -66,6 +66,8 @@ function notifApp() {
     showPush: false,
     showScheduled: false,
     showTemplates: false,
+    showWebhooks: false,
+    showDelivery: false,
     menuOpen: false,
 
     sendForm: { channels: '', all: false, title: '', type: 'info', ttl: '', url: '', data: '', template: '', vars: {}, when: 'now', sendAt: '', repeat: '', count: '' },
@@ -74,6 +76,13 @@ function notifApp() {
     tplBusy: false,
     scheduled: [],
     scheduledLoading: false,
+    webhooks: [],
+    whForm: { name: '', kind: 'discord', url: '', channels: '*', types: [] },
+    whBusy: false,
+    whSecret: null, // { name, secret } shown after creating a JSON webhook
+    delivery: null,
+    deliveryFor: null,
+    deliveryLoading: false,
     timeZone: (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'),
     newChannelForm: { name: '', visibility: 'public' },
     editForm: { id: '', title: '', type: 'info', url: '', data: '' },
@@ -639,6 +648,121 @@ function notifApp() {
       } catch (e) {
         this.fail(e, 'Failed to delete the template');
       }
+    },
+
+    // ── Webhooks ──────────────────────────────────────────────────────────
+
+    async openWebhooks() {
+      this.whForm = { name: '', kind: 'discord', url: '', channels: '*', types: [] };
+      this.whSecret = null;
+      this.showWebhooks = true;
+      await this.loadWebhooks();
+    },
+
+    async loadWebhooks() {
+      try {
+        this.webhooks = (await this.api('GET', '/webhooks')).data;
+      } catch (e) {
+        this.fail(e, 'Failed to load webhooks');
+      }
+    },
+
+    webhookUrlHint(kind) {
+      if (kind === 'discord') return 'https://discord.com/api/webhooks/…';
+      if (kind === 'slack') return 'https://hooks.slack.com/services/…';
+      return 'https://your-server.example/notifications';
+    },
+
+    async createWebhook() {
+      if (this.whBusy) return;
+      var f = this.whForm;
+      var channels = f.channels.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+      if (!f.name.trim() || !f.url.trim() || channels.length === 0) return this.toast('Name, URL and channels are required', 'error');
+      var payload = { name: f.name.trim(), kind: f.kind, url: f.url.trim(), channels: channels };
+      if (f.types.length > 0 && f.types.length < this.types.length) payload.types = f.types.slice();
+      this.whBusy = true;
+      try {
+        var created = (await this.api('POST', '/webhooks', payload)).data;
+        this.toast('Webhook "' + created.name + '" added');
+        this.whSecret = created.secret ? { name: created.name, secret: created.secret } : null;
+        this.whForm = { name: '', kind: f.kind, url: '', channels: '*', types: [] };
+        await this.loadWebhooks();
+      } catch (e) {
+        this.fail(e, 'Failed to add the webhook');
+      } finally {
+        this.whBusy = false;
+      }
+    },
+
+    async toggleWebhook(w) {
+      try {
+        await this.api('PATCH', '/webhooks/' + encodeURIComponent(w.id), { enabled: !w.enabled });
+        await this.loadWebhooks();
+      } catch (e) {
+        this.fail(e, 'Failed to change the webhook');
+      }
+    },
+
+    async testWebhook(w) {
+      try {
+        var r = (await this.api('POST', '/webhooks/' + encodeURIComponent(w.id) + '/test')).data;
+        if (r.delivered) this.toast('Test message delivered to "' + w.name + '"');
+        else this.toast('Test failed: ' + (r.detail || 'no response'), 'error');
+        await this.loadWebhooks();
+      } catch (e) {
+        this.fail(e, 'Failed to send the test');
+      }
+    },
+
+    async deleteWebhook(w) {
+      try {
+        await this.api('DELETE', '/webhooks/' + encodeURIComponent(w.id));
+        this.toast('Webhook deleted');
+        await this.loadWebhooks();
+      } catch (e) {
+        this.fail(e, 'Failed to delete the webhook');
+      }
+    },
+
+    describeWebhook(w) {
+      var parts = [w.kind === 'json' ? 'JSON' : w.kind.charAt(0).toUpperCase() + w.kind.slice(1)];
+      parts.push(w.channels.join(', '));
+      parts.push(w.types ? w.types.join(', ') : 'all types');
+      return parts.join(' · ');
+    },
+
+    // ── Delivery report ───────────────────────────────────────────────────
+
+    async openDelivery(notif) {
+      this.deliveryFor = { channel: notif.channel, id: notif.id, title: notif.title };
+      this.delivery = null;
+      this.showDelivery = true;
+      await this.loadDelivery();
+    },
+
+    async loadDelivery() {
+      if (!this.deliveryFor) return;
+      this.deliveryLoading = true;
+      try {
+        var path = '/notifications/' + encodeURIComponent(this.deliveryFor.channel) + '/' + encodeURIComponent(this.deliveryFor.id) + '/delivery';
+        this.delivery = (await this.api('GET', path)).data;
+      } catch (e) {
+        this.fail(e, 'Failed to load the delivery report');
+      } finally {
+        this.deliveryLoading = false;
+      }
+    },
+
+    deliveryRows() {
+      if (!this.delivery) return [];
+      var t = this.delivery.transports;
+      return [
+        { label: 'Browsers (Web Push)', c: t.webPush },
+        { label: 'Apps (FCM)', c: t.fcm },
+        { label: 'Telegram', c: t.telegram },
+        { label: 'Webhooks', c: t.webhooks },
+        { label: 'Inbox (opens)', c: t.inbox },
+      ];
     },
 
     // ── Push ──────────────────────────────────────────────────────────────

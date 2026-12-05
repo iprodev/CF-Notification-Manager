@@ -1,6 +1,6 @@
 name: cf_notifications
 description: Client for the Notification Manager API on Cloudflare Workers. Incremental sync for Flutter and Dart apps, plus publishing.
-version: 2.3.0
+version: 2.4.0
 repository: https://github.com/iprodev/CF-Notification-Manager/tree/main/sdk/dart
 topics: [notifications, cloudflare, flutter]
 
@@ -8,6 +8,7 @@ environment:
   sdk: ">=3.3.0 <4.0.0"
 
 dependencies:
+  crypto: ">=3.0.0 <4.0.0"
   http: ">=1.1.0 <2.0.0"
   web_socket_channel: ">=3.0.0 <4.0.0"
 

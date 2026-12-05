@@ -213,6 +213,82 @@ export declare class NotificationAPIError extends Error {
   readonly retryAfter?: number;
 }
 
+export interface DeliveryCounts {
+  /** Accepted by the push service, Telegram or the webhook endpoint. */
+  sent: number;
+  /** Rejected, or still failing after the last retry. */
+  failed: number;
+  /** The device or subscription no longer existed and was removed. */
+  removed: number;
+  /** Waiting for another attempt. */
+  retrying: number;
+  /** Opens reported for this transport. */
+  opened: number;
+}
+
+export interface DeliveryReport {
+  notificationId: string;
+  channel: string;
+  status: 'sending' | 'done';
+  totals: DeliveryCounts;
+  transports: {
+    webPush: DeliveryCounts;
+    fcm: DeliveryCounts;
+    telegram: DeliveryCounts;
+    webhooks: DeliveryCounts;
+    inbox: DeliveryCounts;
+  };
+}
+
+export type WebhookKind = 'discord' | 'slack' | 'json';
+
+export interface WebhookInput {
+  name: string;
+  kind: WebhookKind;
+  url: string;
+  /** Channel names, prefixes ending in "*", or "*" (default ["*"]). */
+  channels?: string[];
+  /** Omit or null for every type. */
+  types?: NotificationType[] | null;
+  enabled?: boolean;
+}
+
+export interface WebhookPatch {
+  name?: string;
+  url?: string;
+  channels?: string[];
+  types?: NotificationType[] | null;
+  enabled?: boolean;
+  rotateSecret?: boolean;
+}
+
+export interface Webhook {
+  id: string;
+  name: string;
+  kind: WebhookKind;
+  url: string;
+  channels: string[];
+  types: NotificationType[] | null;
+  /** Signing secret, json webhooks only. */
+  secret: string | null;
+  enabled: boolean;
+  failures: number;
+  lastSuccessAt: number | null;
+  lastError: string | null;
+  lastErrorAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** Checks the X-Webhook-Signature of a json webhook request (raw body, as received). */
+export declare function verifyWebhook(
+  secret: string,
+  body: string,
+  timestamp: string | number | null | undefined,
+  signature: string | null | undefined,
+  options?: { toleranceSeconds?: number },
+): Promise<boolean>;
+
 export declare class NotificationClient {
   constructor(baseUrl: string, options?: ClientOptions);
 
@@ -268,6 +344,14 @@ export declare class NotificationClient {
     options?: { platform?: 'android' | 'ios' | 'web' },
   ): Promise<{ id: string; channels: string[]; missing: string[] }>;
   unregisterDevice(token: string): Promise<boolean>;
+  getDelivery(channel: string, id: string): Promise<DeliveryReport>;
+  reportOpened(channel: string, id: string, options?: { source?: 'inbox' | 'fcm' | 'webpush' }): Promise<void>;
+  listWebhooks(): Promise<Webhook[]>;
+  createWebhook(input: WebhookInput): Promise<Webhook>;
+  getWebhook(id: string): Promise<Webhook>;
+  updateWebhook(id: string, patch: WebhookPatch): Promise<Webhook>;
+  deleteWebhook(id: string): Promise<void>;
+  testWebhook(id: string): Promise<{ delivered: boolean; httpStatus: number; detail: string | null; webhook: Webhook }>;
 
   /**
    * Browsers: turns on push notifications for `channels` (replacing an earlier list). Needs

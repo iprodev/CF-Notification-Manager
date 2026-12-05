@@ -21,7 +21,7 @@
  *                    { idempotencyKey: 'order-1042' });
  */
 
-export const SDK_VERSION = '2.3.0';
+export const SDK_VERSION = '2.4.0';
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
@@ -295,6 +295,73 @@ export class NotificationClient {
     await this._request('DELETE', `/templates/${enc(name)}`, undefined, { auth: true });
   }
 
+  // ─── Delivery reports ──────────────────────────────────────────────────────
+
+  /**
+   * Messages sent, failed, removed and retrying per transport, and the opens reported.
+   * Needs a key with publish access to the channel.
+   * @returns {Promise<DeliveryReport>}
+   */
+  async getDelivery(channel, id) {
+    return (await this._request('GET', `/notifications/${enc(channel)}/${enc(id)}/delivery`, undefined, { auth: true }))
+      .data;
+  }
+
+  /**
+   * Counts an open in the delivery report. Call it when a user opens a notification in your
+   * app ('fcm' for a tapped FCM notification) or in a list in your UI ('inbox'). The service
+   * worker reports Web Push clicks itself. Private channels need an apiKey with read access.
+   * @param {string} channel
+   * @param {string} id
+   * @param {{ source?: 'inbox'|'fcm'|'webpush' }} [opts]
+   * @returns {Promise<void>}
+   */
+  async reportOpened(channel, id, { source = 'inbox' } = {}) {
+    await this._request('POST', `/notifications/${enc(channel)}/${enc(id)}/opened`, { source });
+  }
+
+  // ─── Webhooks (master key or panel session) ────────────────────────────────
+
+  /** @returns {Promise<Webhook[]>} */
+  async listWebhooks() {
+    return (await this._request('GET', '/webhooks', undefined, { auth: true })).data;
+  }
+
+  /**
+   * Posts new notifications to Discord, Slack or your own server ('json', signed: keep `secret`).
+   * @param {WebhookInput} input
+   * @returns {Promise<Webhook>}
+   */
+  async createWebhook(input) {
+    return (await this._request('POST', '/webhooks', input, { auth: true })).data;
+  }
+
+  /** @returns {Promise<Webhook>} */
+  async getWebhook(id) {
+    return (await this._request('GET', `/webhooks/${enc(id)}`, undefined, { auth: true })).data;
+  }
+
+  /**
+   * Changes name, url, channels, types or enabled; `rotateSecret: true` makes a new signing secret.
+   * @returns {Promise<Webhook>}
+   */
+  async updateWebhook(id, patch) {
+    return (await this._request('PATCH', `/webhooks/${enc(id)}`, patch, { auth: true })).data;
+  }
+
+  /** @returns {Promise<void>} */
+  async deleteWebhook(id) {
+    await this._request('DELETE', `/webhooks/${enc(id)}`, undefined, { auth: true });
+  }
+
+  /**
+   * Sends a test message now.
+   * @returns {Promise<{ delivered: boolean, httpStatus: number, detail: string|null, webhook: Webhook }>}
+   */
+  async testWebhook(id) {
+    return (await this._request('POST', `/webhooks/${enc(id)}/test`, undefined, { auth: true })).data;
+  }
+
   // ─── Native apps (FCM) ─────────────────────────────────────────────────────
 
   /**
@@ -489,6 +556,39 @@ export class NotificationClient {
       if (timer) clearTimeout(timer);
     }
   }
+}
+
+// ─── Webhook signatures ───────────────────────────────────────────────────────
+
+/**
+ * Checks a request from a "json" webhook on your server. Pass the raw body (as received,
+ * before parsing) and the X-Webhook-Timestamp and X-Webhook-Signature headers.
+ * Requests older than `toleranceSeconds` are rejected (0 turns the age check off).
+ *
+ * @example
+ * const ok = await verifyWebhook(process.env.WEBHOOK_SECRET, rawBody,
+ *   req.headers['x-webhook-timestamp'], req.headers['x-webhook-signature']);
+ * @param {string} secret
+ * @param {string} body
+ * @param {string|number|null|undefined} timestamp
+ * @param {string|null|undefined} signature
+ * @param {{ toleranceSeconds?: number }} [opts]
+ * @returns {Promise<boolean>}
+ */
+export async function verifyWebhook(secret, body, timestamp, signature, { toleranceSeconds = 300 } = {}) {
+  const ts = Number(timestamp);
+  if (!secret || !signature || !Number.isInteger(ts)) return false;
+  if (toleranceSeconds > 0 && Math.abs(Date.now() / 1000 - ts) > toleranceSeconds) return false;
+  const subtle = globalThis.crypto?.subtle ?? (await import('node:crypto')).webcrypto.subtle;
+  const encoder = new TextEncoder();
+  const key = await subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = new Uint8Array(await subtle.sign('HMAC', key, encoder.encode(`${ts}.${body}`)));
+  const expected = 'v1=' + [...mac].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const given = String(signature).trim();
+  if (given.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ given.charCodeAt(i);
+  return diff === 0;
 }
 
 // ─── FeedSync ─────────────────────────────────────────────────────────────────

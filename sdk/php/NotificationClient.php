@@ -44,7 +44,7 @@ class ApiException extends \RuntimeException
 
 class NotificationClient
 {
-    public const VERSION = '2.3.0';
+    public const VERSION = '2.4.0';
 
     private string $baseUrl;
     private ?string $apiKey;
@@ -310,6 +310,78 @@ class NotificationClient
     public function deleteTemplate(string $name): void
     {
         $this->request('DELETE', '/templates/' . rawurlencode($name), null, true);
+    }
+
+    // ─── Delivery reports ────────────────────────────────────────────────────
+
+    /** Messages sent, failed, removed and retrying per transport, and the opens reported (publish access). */
+    public function getDelivery(string $channel, string $id): array
+    {
+        return $this->request('GET', '/notifications/' . rawurlencode($channel) . '/' . rawurlencode($id) . '/delivery', null, true)['data'];
+    }
+
+    /** Counts an open in the delivery report. $source: 'inbox', 'fcm' or 'webpush'. */
+    public function reportOpened(string $channel, string $id, string $source = 'inbox'): void
+    {
+        $this->request('POST', '/notifications/' . rawurlencode($channel) . '/' . rawurlencode($id) . '/opened', ['source' => $source]);
+    }
+
+    // ─── Webhooks (master API key) ───────────────────────────────────────────
+
+    /** @return array[] */
+    public function listWebhooks(): array
+    {
+        return $this->request('GET', '/webhooks', null, true)['data'];
+    }
+
+    /**
+     * Posts new notifications to Discord, Slack or your own server ('json', signed: keep 'secret').
+     *
+     * @param array{name: string, kind: string, url: string, channels?: string[], types?: ?string[], enabled?: bool} $input
+     */
+    public function createWebhook(array $input): array
+    {
+        return $this->request('POST', '/webhooks', $input, true)['data'];
+    }
+
+    public function getWebhook(string $id): array
+    {
+        return $this->request('GET', '/webhooks/' . rawurlencode($id), null, true)['data'];
+    }
+
+    /** Changes name, url, channels, types (null: every type), enabled; 'rotateSecret' => true for a new secret. */
+    public function updateWebhook(string $id, array $patch): array
+    {
+        return $this->request('PATCH', '/webhooks/' . rawurlencode($id), $patch, true)['data'];
+    }
+
+    public function deleteWebhook(string $id): void
+    {
+        $this->request('DELETE', '/webhooks/' . rawurlencode($id), null, true);
+    }
+
+    /** Sends a test message now: ['delivered' => bool, 'httpStatus' => int, 'detail' => ?string, 'webhook' => array]. */
+    public function testWebhook(string $id): array
+    {
+        return $this->request('POST', '/webhooks/' . rawurlencode($id) . '/test', null, true)['data'];
+    }
+
+    /**
+     * Checks a request from a 'json' webhook: the raw body (file_get_contents('php://input'))
+     * and the X-Webhook-Timestamp and X-Webhook-Signature headers. Requests older than
+     * $toleranceSeconds are rejected (0 turns the age check off).
+     */
+    public static function verifyWebhook(string $secret, string $body, ?string $timestamp, ?string $signature, int $toleranceSeconds = 300): bool
+    {
+        if ($secret === '' || $signature === null || $timestamp === null || !preg_match('/^\d+$/', trim($timestamp))) {
+            return false;
+        }
+        $ts = (int) trim($timestamp);
+        if ($toleranceSeconds > 0 && abs(time() - $ts) > $toleranceSeconds) {
+            return false;
+        }
+        $expected = 'v1=' . hash_hmac('sha256', $ts . '.' . $body, $secret);
+        return hash_equals($expected, trim($signature));
     }
 
     private static function time(mixed $value): mixed

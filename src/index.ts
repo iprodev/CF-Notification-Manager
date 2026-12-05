@@ -14,6 +14,7 @@ import { pushRoutes } from './routes/push';
 import { scheduledRoutes } from './routes/scheduled';
 import { templateRoutes } from './routes/templates';
 import { telegramRoutes } from './routes/telegram';
+import { webhookRoutes } from './routes/webhooks';
 import type { Scope } from './types';
 
 export { NotificationHub } from './hub';
@@ -49,6 +50,8 @@ export const ROUTES: ReadonlyArray<{ method: string; path: string; auth: RouteAu
   { method: 'GET', path: '/notifications/:channel', auth: 'optional' },
   { method: 'DELETE', path: '/notifications/:channel', auth: 'manage' },
   { method: 'GET', path: '/notifications/:channel/:id', auth: 'optional' },
+  { method: 'GET', path: '/notifications/:channel/:id/delivery', auth: 'publish' },
+  { method: 'POST', path: '/notifications/:channel/:id/opened', auth: 'optional' },
   { method: 'PATCH', path: '/notifications/:channel/:id', auth: 'publish' },
   { method: 'DELETE', path: '/notifications/:channel/:id', auth: 'publish' },
   { method: 'GET', path: '/push/config', auth: 'none' },
@@ -70,11 +73,18 @@ export const ROUTES: ReadonlyArray<{ method: string; path: string; auth: RouteAu
   { method: 'POST', path: '/telegram/subscriptions', auth: 'manage' },
   { method: 'DELETE', path: '/telegram/subscriptions/:channel/:chatId', auth: 'manage' },
   { method: 'POST', path: '/telegram/webhook', auth: 'webhook' },
+  { method: 'GET', path: '/webhooks', auth: 'admin' },
+  { method: 'POST', path: '/webhooks', auth: 'admin' },
+  { method: 'GET', path: '/webhooks/:id', auth: 'admin' },
+  { method: 'PATCH', path: '/webhooks/:id', auth: 'admin' },
+  { method: 'DELETE', path: '/webhooks/:id', auth: 'admin' },
+  { method: 'POST', path: '/webhooks/:id/test', auth: 'admin' },
 ];
 
 const PUBLIC_READ = /^\/(feed|ws|health|push\/config|notifications\/[^/]+(\/[^/]+)?)\/?$/;
-/** Writes any web page may make: subscribing a browser to push notifications. */
-const PUBLIC_WRITE = /^\/push\/(subscriptions|unsubscribe|devices|devices\/unregister)\/?$/;
+/** Writes any web page may make: subscribing to push notifications and reporting opens. */
+const PUBLIC_WRITE =
+  /^\/(push\/(subscriptions|unsubscribe|devices|devices\/unregister)|notifications\/[^/]+\/[^/]+\/opened)\/?$/;
 export const publicLimiter = new FixedWindowLimiter(60_000);
 
 /** Endpoints open to every origin and rate limited per IP. */
@@ -142,6 +152,7 @@ app.route('/', pushRoutes);
 app.route('/', telegramRoutes);
 app.route('/', templateRoutes);
 app.route('/', scheduledRoutes);
+app.route('/', webhookRoutes);
 
 // 405 for known paths with an unsupported method.
 for (const path of new Set(ROUTES.map((r) => r.path))) {

@@ -73,3 +73,28 @@ s, err := admin.Schedule(ctx, cfnotifications.ScheduleInput{
 }, nil)
 admin.CancelScheduled(ctx, s.ID)
 ```
+
+## Delivery reports and webhooks
+
+```go
+report, err := admin.GetDelivery(ctx, "my-shop", id)  // report.Totals.Sent, .Failed, .Opened …
+err = client.ReportOpened(ctx, "my-shop", id, "inbox") // an open in your own UI
+
+hook, err := admin.CreateWebhook(ctx, cfnotifications.WebhookInput{
+	Name: "Backend", Kind: "json", URL: "https://api.example.com/hooks/notifications"})
+// keep *hook.Secret on your server
+```
+
+Check json webhook requests with the raw body:
+
+```go
+http.HandleFunc("/hooks/notifications", func(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if !cfnotifications.VerifyWebhook(secret, body, r.Header.Get("X-Webhook-Timestamp"),
+		r.Header.Get("X-Webhook-Signature"), 5*time.Minute) {
+		http.Error(w, "bad signature", http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+})
+```

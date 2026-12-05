@@ -329,3 +329,135 @@ class ScheduledNotification {
         createdBy: json['createdBy'] as String? ?? '',
       );
 }
+
+/// Counters of one transport in a [DeliveryReport].
+class DeliveryCounts {
+  const DeliveryCounts({this.sent = 0, this.failed = 0, this.removed = 0, this.retrying = 0, this.opened = 0});
+
+  /// Accepted by the push service, Telegram or the webhook endpoint.
+  final int sent;
+
+  /// Rejected, or still failing after the last retry.
+  final int failed;
+
+  /// The device or subscription no longer existed and was removed.
+  final int removed;
+
+  /// Waiting for another attempt.
+  final int retrying;
+
+  /// Opens reported.
+  final int opened;
+
+  factory DeliveryCounts.fromJson(Map<String, dynamic>? json) => json == null
+      ? const DeliveryCounts()
+      : DeliveryCounts(
+          sent: (json['sent'] as num?)?.toInt() ?? 0,
+          failed: (json['failed'] as num?)?.toInt() ?? 0,
+          removed: (json['removed'] as num?)?.toInt() ?? 0,
+          retrying: (json['retrying'] as num?)?.toInt() ?? 0,
+          opened: (json['opened'] as num?)?.toInt() ?? 0,
+        );
+}
+
+/// How a notification was delivered, per transport.
+class DeliveryReport {
+  const DeliveryReport({
+    required this.notificationId,
+    required this.channel,
+    required this.done,
+    required this.totals,
+    required this.webPush,
+    required this.fcm,
+    required this.telegram,
+    required this.webhooks,
+    required this.inbox,
+  });
+
+  final String notificationId;
+  final String channel;
+
+  /// False while messages are queued or waiting for a retry.
+  final bool done;
+  final DeliveryCounts totals;
+  final DeliveryCounts webPush;
+  final DeliveryCounts fcm;
+  final DeliveryCounts telegram;
+  final DeliveryCounts webhooks;
+
+  /// Opens reported from lists in your UI.
+  final DeliveryCounts inbox;
+
+  factory DeliveryReport.fromJson(Map<String, dynamic> json) {
+    final t = (json['transports'] as Map?)?.cast<String, dynamic>() ?? const {};
+    DeliveryCounts c(String k) => DeliveryCounts.fromJson((t[k] as Map?)?.cast<String, dynamic>());
+    return DeliveryReport(
+      notificationId: json['notificationId'] as String,
+      channel: json['channel'] as String,
+      done: json['status'] == 'done',
+      totals: DeliveryCounts.fromJson((json['totals'] as Map?)?.cast<String, dynamic>()),
+      webPush: c('webPush'),
+      fcm: c('fcm'),
+      telegram: c('telegram'),
+      webhooks: c('webhooks'),
+      inbox: c('inbox'),
+    );
+  }
+}
+
+/// Where an open happened, for [NotificationClient.reportOpened].
+enum OpenSource { inbox, fcm, webpush }
+
+/// The kind of a [Webhook].
+enum WebhookKind { discord, slack, json }
+
+/// Posts new notifications to Discord, Slack or your own server.
+class Webhook {
+  const Webhook({
+    required this.id,
+    required this.name,
+    required this.kind,
+    required this.url,
+    required this.channels,
+    required this.types,
+    required this.secret,
+    required this.enabled,
+    required this.failures,
+    required this.lastSuccessAt,
+    required this.lastError,
+  });
+
+  final String id;
+  final String name;
+  final WebhookKind kind;
+  final String url;
+  final List<String> channels;
+
+  /// Null: every type.
+  final List<NotificationType>? types;
+
+  /// Signing secret of json webhooks (see [verifyWebhook]).
+  final String? secret;
+  final bool enabled;
+  final int failures;
+  final DateTime? lastSuccessAt;
+  final String? lastError;
+
+  factory Webhook.fromJson(Map<String, dynamic> json) => Webhook(
+        id: json['id'] as String,
+        name: json['name'] as String,
+        kind: WebhookKind.values.firstWhere((k) => k.name == json['kind'], orElse: () => WebhookKind.json),
+        url: json['url'] as String,
+        channels: (json['channels'] as List).cast<String>(),
+        types: (json['types'] as List?)
+            ?.map((t) => NotificationType.values.firstWhere((x) => x.name == t, orElse: () => NotificationType.info))
+            .toList(),
+        secret: json['secret'] as String?,
+        enabled: json['enabled'] == true,
+        failures: (json['failures'] as num?)?.toInt() ?? 0,
+        lastSuccessAt: json['lastSuccessAt'] == null
+            ? null
+            : DateTime.fromMillisecondsSinceEpoch((json['lastSuccessAt'] as num).toInt()),
+        lastError: json['lastError'] as String?,
+      );
+}

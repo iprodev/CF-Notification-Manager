@@ -100,3 +100,33 @@ await admin.cancelScheduled(s.id);
 // React Native / Capacitor / Flutter web apps with Firebase: register the FCM token.
 await client.registerDevice(fcmToken, ['my-shop'], { platform: 'android' });
 ```
+
+## Delivery reports and webhooks
+
+```js
+const report = await admin.getDelivery('my-shop', id);
+// report.totals → { sent, failed, removed, retrying, opened }; report.transports.webPush / fcm / telegram / webhooks / inbox
+
+// Count opens from your own UI (push-sw.js reports Web Push clicks itself; ?opens=0 turns that off).
+await client.reportOpened('my-shop', id);                       // source: 'inbox'
+await client.reportOpened('my-shop', id, { source: 'fcm' });    // a tapped app notification
+
+// Post new notifications to Discord, Slack or your server (master key).
+await admin.createWebhook({ name: 'Alerts', kind: 'discord', url: discordUrl, channels: ['shop-*'], types: ['error'] });
+const hook = await admin.createWebhook({ name: 'Backend', kind: 'json', url: 'https://api.example.com/hooks/notifications' });
+// keep hook.secret on your server
+```
+
+Check json webhook requests on your server with the raw body:
+
+```js
+import { verifyWebhook } from './NotificationClient.js';
+
+app.post('/hooks/notifications', express.text({ type: 'application/json' }), async (req, res) => {
+  const ok = await verifyWebhook(process.env.WEBHOOK_SECRET, req.body,
+    req.get('X-Webhook-Timestamp'), req.get('X-Webhook-Signature'));
+  if (!ok) return res.sendStatus(401);
+  const { event, notification } = JSON.parse(req.body);
+  res.sendStatus(204);
+});
+```

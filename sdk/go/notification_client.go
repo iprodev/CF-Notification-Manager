@@ -26,6 +26,9 @@ package cfnotifications
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,7 +43,7 @@ import (
 )
 
 // Version of this SDK.
-const Version = "2.3.0"
+const Version = "2.4.0"
 
 // maxResponseBytes caps how much of a response body is read.
 const maxResponseBytes = 4 << 20
@@ -725,6 +728,220 @@ func (c *Client) GetScheduled(ctx context.Context, id string) (*Scheduled, error
 // CancelScheduled cancels a scheduled notification and its repeats.
 func (c *Client) CancelScheduled(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/scheduled/"+url.PathEscape(id), nil, true, "", nil)
+}
+
+// ─── Delivery reports ─────────────────────────────────────────────────────────
+
+// DeliveryCounts are the counters of one transport.
+type DeliveryCounts struct {
+	Sent     int `json:"sent"`     // accepted by the push service, Telegram or the webhook endpoint
+	Failed   int `json:"failed"`   // rejected, or still failing after the last retry
+	Removed  int `json:"removed"`  // the device or subscription no longer existed
+	Retrying int `json:"retrying"` // waiting for another attempt
+	Opened   int `json:"opened"`   // opens reported
+}
+
+// DeliveryReport tells how a notification was delivered.
+type DeliveryReport struct {
+	NotificationID string         `json:"notificationId"`
+	Channel        string         `json:"channel"`
+	Status         string         `json:"status"` // "sending" or "done"
+	Totals         DeliveryCounts `json:"totals"`
+	Transports     struct {
+		WebPush  DeliveryCounts `json:"webPush"`
+		FCM      DeliveryCounts `json:"fcm"`
+		Telegram DeliveryCounts `json:"telegram"`
+		Webhooks DeliveryCounts `json:"webhooks"`
+		Inbox    DeliveryCounts `json:"inbox"`
+	} `json:"transports"`
+}
+
+// GetDelivery returns the delivery report of a notification (publish access to the channel).
+func (c *Client) GetDelivery(ctx context.Context, channel, id string) (*DeliveryReport, error) {
+	var out struct {
+		Data DeliveryReport `json:"data"`
+	}
+	path := "/notifications/" + url.PathEscape(channel) + "/" + url.PathEscape(id) + "/delivery"
+	if err := c.do(ctx, http.MethodGet, path, nil, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// ReportOpened counts an open in the delivery report. source is "inbox" (a list in your UI),
+// "fcm" (a tapped app notification) or "webpush"; empty means "inbox".
+func (c *Client) ReportOpened(ctx context.Context, channel, id, source string) error {
+	if source == "" {
+		source = "inbox"
+	}
+	path := "/notifications/" + url.PathEscape(channel) + "/" + url.PathEscape(id) + "/opened"
+	return c.do(ctx, http.MethodPost, path, map[string]string{"source": source}, false, "", nil)
+}
+
+// ─── Webhooks (master API key) ────────────────────────────────────────────────
+
+// Webhook posts new notifications to Discord, Slack or your own server.
+type Webhook struct {
+	ID            string             `json:"id"`
+	Name          string             `json:"name"`
+	Kind          string             `json:"kind"` // discord | slack | json
+	URL           string             `json:"url"`
+	Channels      []string           `json:"channels"`
+	Types         []NotificationType `json:"types"`  // nil: every type
+	Secret        *string            `json:"secret"` // json webhooks: the signing secret
+	Enabled       bool               `json:"enabled"`
+	Failures      int                `json:"failures"`
+	LastSuccessAt *int64             `json:"lastSuccessAt"`
+	LastError     *string            `json:"lastError"`
+	LastErrorAt   *int64             `json:"lastErrorAt"`
+	CreatedAt     int64              `json:"createdAt"`
+	UpdatedAt     int64              `json:"updatedAt"`
+}
+
+// WebhookInput creates a webhook. Channels defaults to every channel; Types to every type.
+type WebhookInput struct {
+	Name     string             `json:"name"`
+	Kind     string             `json:"kind"`
+	URL      string             `json:"url"`
+	Channels []string           `json:"channels,omitempty"`
+	Types    []NotificationType `json:"types,omitempty"`
+	Disabled bool               `json:"-"`
+}
+
+// MarshalJSON sends "enabled".
+func (in WebhookInput) MarshalJSON() ([]byte, error) {
+	type plain WebhookInput
+	return json.Marshal(struct {
+		plain
+		Enabled bool `json:"enabled"`
+	}{plain(in), !in.Disabled})
+}
+
+// WebhookPatch changes a webhook; unset fields stay as they are.
+type WebhookPatch struct {
+	Name         *string
+	URL          *string
+	Channels     []string
+	Types        []NotificationType
+	AllTypes     bool // true: every type again
+	Enabled      *bool
+	RotateSecret bool // json webhooks: a new signing secret
+}
+
+// MarshalJSON sends only the fields that change.
+func (p WebhookPatch) MarshalJSON() ([]byte, error) {
+	m := map[string]interface{}{}
+	if p.Name != nil {
+		m["name"] = *p.Name
+	}
+	if p.URL != nil {
+		m["url"] = *p.URL
+	}
+	if p.Channels != nil {
+		m["channels"] = p.Channels
+	}
+	if p.AllTypes {
+		m["types"] = nil
+	} else if p.Types != nil {
+		m["types"] = p.Types
+	}
+	if p.Enabled != nil {
+		m["enabled"] = *p.Enabled
+	}
+	if p.RotateSecret {
+		m["rotateSecret"] = true
+	}
+	return json.Marshal(m)
+}
+
+// WebhookTestResult is the answer of TestWebhook.
+type WebhookTestResult struct {
+	Delivered  bool    `json:"delivered"`
+	HTTPStatus int     `json:"httpStatus"`
+	Detail     *string `json:"detail"`
+	Webhook    Webhook `json:"webhook"`
+}
+
+// Bool returns a pointer, for WebhookPatch.Enabled.
+func Bool(b bool) *bool { return &b }
+
+// ListWebhooks returns every webhook.
+func (c *Client) ListWebhooks(ctx context.Context) ([]Webhook, error) {
+	var out struct {
+		Data []Webhook `json:"data"`
+	}
+	err := c.do(ctx, http.MethodGet, "/webhooks", nil, true, "", &out)
+	return out.Data, err
+}
+
+// CreateWebhook adds a webhook. For kind "json", keep Secret to check signatures (VerifyWebhook).
+func (c *Client) CreateWebhook(ctx context.Context, in WebhookInput) (*Webhook, error) {
+	var out struct {
+		Data Webhook `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/webhooks", in, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// GetWebhook returns one webhook.
+func (c *Client) GetWebhook(ctx context.Context, id string) (*Webhook, error) {
+	var out struct {
+		Data Webhook `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/webhooks/"+url.PathEscape(id), nil, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// UpdateWebhook changes a webhook. Turning it back on resets its failure count.
+func (c *Client) UpdateWebhook(ctx context.Context, id string, p WebhookPatch) (*Webhook, error) {
+	var out struct {
+		Data Webhook `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodPatch, "/webhooks/"+url.PathEscape(id), p, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// DeleteWebhook removes a webhook.
+func (c *Client) DeleteWebhook(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/webhooks/"+url.PathEscape(id), nil, true, "", nil)
+}
+
+// TestWebhook sends a test message now.
+func (c *Client) TestWebhook(ctx context.Context, id string) (*WebhookTestResult, error) {
+	var out struct {
+		Data WebhookTestResult `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/webhooks/"+url.PathEscape(id)+"/test", nil, true, "", &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// VerifyWebhook checks a request from a "json" webhook: the raw body and the
+// X-Webhook-Timestamp and X-Webhook-Signature headers. Requests older than
+// tolerance are rejected (0 turns the age check off; 5 minutes is a good value).
+func VerifyWebhook(secret string, body []byte, timestamp, signature string, tolerance time.Duration) bool {
+	ts, err := strconv.ParseInt(strings.TrimSpace(timestamp), 10, 64)
+	if err != nil || secret == "" || signature == "" {
+		return false
+	}
+	if tolerance > 0 {
+		age := time.Since(time.Unix(ts, 0))
+		if age > tolerance || age < -tolerance {
+			return false
+		}
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(strconv.FormatInt(ts, 10) + "."))
+	mac.Write(body)
+	expected := "v1=" + hex.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(expected), []byte(strings.TrimSpace(signature)))
 }
 
 // ─── Templates ────────────────────────────────────────────────────────────────

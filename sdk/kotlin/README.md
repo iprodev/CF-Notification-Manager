@@ -89,3 +89,16 @@ admin.notify(NotifyInput("my-shop", template = "order-shipped", vars = mapOf("or
 admin.schedule(ScheduleInput(sendAt = Instant.parse("2026-12-07T08:20:00Z").toEpochMilli(), channel = "team",
     title = "Stand-up", body = "In 10 minutes", repeat = Repeat(every = "day", timezone = "Europe/Stockholm", count = 30)))
 ```
+
+## Delivery reports, opens and webhooks
+
+```kotlin
+// When the user taps a notification (the intent extras hold id and channel from the message data):
+client.reportOpened(channel, id, OpenSource.FCM)
+
+// Server side:
+val report = admin.getDelivery("my-shop", id)          // report.totals.sent, .opened …
+val hook = admin.createWebhook(WebhookInput("Backend", WebhookKind.JSON, "https://api.example.com/hooks/notifications"))
+// keep hook.secret on your server; check requests with
+verifyWebhook(secret, rawBody, call.request.header("X-Webhook-Timestamp"), call.request.header("X-Webhook-Signature"))
+```

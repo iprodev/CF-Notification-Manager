@@ -151,5 +151,27 @@ for ($i = 0; $i < 20 && !in_array('Later', $titles, true); $i++) {
 check(in_array('Later', $titles, true), 'the scheduled notification was published');
 $admin->deleteTemplate($tpl);
 
+// Delivery reports and webhooks
+$dlv = 'phpdlv-' . bin2hex(random_bytes(4));
+$n = $admin->notify(['channel' => $dlv, 'title' => 'Report', 'body' => 'Body', 'format' => 'text']);
+$reader->reportOpened($dlv, $n['id']);
+$reader->reportOpened($dlv, $n['id'], 'fcm');
+$report = $admin->getDelivery($dlv, $n['id']);
+check($report['totals']['opened'] === 2 && $report['transports']['fcm']['opened'] === 1, 'delivery report counts opens');
+$hook = $admin->createWebhook(['name' => 'php', 'kind' => 'json', 'url' => 'https://hooks.example.org/php', 'channels' => [$dlv]]);
+check(str_starts_with($hook['secret'], 'whsec_'), 'json webhooks get a secret');
+$updated = $admin->updateWebhook($hook['id'], ['types' => ['error'], 'rotateSecret' => true]);
+check($updated['types'] === ['error'] && $updated['secret'] !== $hook['secret'], 'updateWebhook');
+check(count(array_filter($admin->listWebhooks(), fn($w) => $w['id'] === $hook['id'])) === 1, 'listWebhooks');
+check(is_bool($admin->testWebhook($hook['id'])['delivered']), 'testWebhook');
+$admin->deleteWebhook($hook['id']);
+expectError(fn() => $admin->getWebhook($hook['id']), 'NOT_FOUND', 'deleted webhook');
+
+$body = '{"event":"webhook.test","webhookId":"wh_1"}';
+$sig  = 'v1=1cd7bd9cb356ca83c08e98a2ff35196fc27ee87515a54432941cf5c4f20e461f';
+check(NotificationClient::verifyWebhook('whsec_test-secret', $body, '1700000000', $sig, 0), 'verifyWebhook accepts a valid signature');
+check(!NotificationClient::verifyWebhook('whsec_test-secret', $body . ' ', '1700000000', $sig, 0), 'verifyWebhook rejects a changed body');
+check(!NotificationClient::verifyWebhook('whsec_test-secret', $body, '1700000000', $sig), 'verifyWebhook rejects old requests');
+
 echo $failures ? "FAILED ($failures)\n" : "OK\n";
 exit($failures ? 1 : 0);

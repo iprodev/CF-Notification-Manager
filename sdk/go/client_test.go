@@ -327,3 +327,83 @@ func TestEndToEndTemplatesAndScheduling(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestVerifyWebhook(t *testing.T) {
+	body := []byte(`{"event":"webhook.test","webhookId":"wh_1"}`)
+	sig := "v1=1cd7bd9cb356ca83c08e98a2ff35196fc27ee87515a54432941cf5c4f20e461f"
+	if !VerifyWebhook("whsec_test-secret", body, "1700000000", sig, 0) {
+		t.Fatal("valid signature rejected")
+	}
+	if VerifyWebhook("whsec_test-secret", append(body, ' '), "1700000000", sig, 0) {
+		t.Fatal("changed body accepted")
+	}
+	if VerifyWebhook("whsec_other", body, "1700000000", sig, 0) {
+		t.Fatal("wrong secret accepted")
+	}
+	if VerifyWebhook("whsec_test-secret", body, "1700000000", sig, 5*time.Minute) {
+		t.Fatal("old request accepted")
+	}
+	if VerifyWebhook("whsec_test-secret", body, "", sig, 0) {
+		t.Fatal("missing timestamp accepted")
+	}
+}
+
+func TestWebhookPatchEncoding(t *testing.T) {
+	b, _ := json.Marshal(WebhookPatch{AllTypes: true, Enabled: Bool(false)})
+	if string(b) != `{"enabled":false,"types":null}` {
+		t.Fatalf("got %s", b)
+	}
+}
+
+func TestEndToEndDeliveryAndWebhooks(t *testing.T) {
+	admin, reader := e2e(t)
+	ctx := context.Background()
+	ch := uniq()
+	n, err := admin.Notify(ctx, NotifyInput{Channel: ch, Title: "Report", Body: "Body", Format: "text"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.ReportOpened(ctx, ch, n.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.ReportOpened(ctx, ch, n.ID, "fcm"); err != nil {
+		t.Fatal(err)
+	}
+	report, err := admin.GetDelivery(ctx, ch, n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Totals.Opened != 2 || report.Transports.FCM.Opened != 1 || report.NotificationID != n.ID {
+		t.Fatalf("report: %+v", report)
+	}
+
+	hook, err := admin.CreateWebhook(ctx, WebhookInput{Name: "go", Kind: "json", URL: "https://hooks.example.org/go", Channels: []string{ch}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hook.Secret == nil || !strings.HasPrefix(*hook.Secret, "whsec_") || !hook.Enabled {
+		t.Fatalf("webhook: %+v", hook)
+	}
+	updated, err := admin.UpdateWebhook(ctx, hook.ID, WebhookPatch{Types: []NotificationType{TypeError}, RotateSecret: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.Types) != 1 || *updated.Secret == *hook.Secret {
+		t.Fatalf("updated: %+v", updated)
+	}
+	list, err := admin.ListWebhooks(ctx)
+	if err != nil || len(list) == 0 {
+		t.Fatal("list", err)
+	}
+	if _, err := admin.TestWebhook(ctx, hook.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.DeleteWebhook(ctx, hook.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = admin.GetWebhook(ctx, hook.ID)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != 404 {
+		t.Fatalf("expected 404, got %v", err)
+	}
+}

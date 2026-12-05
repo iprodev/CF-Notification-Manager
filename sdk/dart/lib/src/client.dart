@@ -1,13 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
 
 import 'errors.dart';
 import 'feed_sync.dart';
 import 'models.dart';
 
-const String sdkVersion = '2.3.0';
+const String sdkVersion = '2.4.0';
 
 /// Client for one deployment of the Notification Manager API.
 ///
@@ -372,6 +373,99 @@ class NotificationClient {
     return (res['data'] as Map)['unregistered'] == true;
   }
 
+  // ─── Delivery reports ──────────────────────────────────────────────────────
+
+  /// Messages sent, failed, removed and retrying per transport, and the opens reported.
+  /// Needs a key with publish access to the channel.
+  Future<DeliveryReport> getDelivery(String channel, String id) async {
+    final res = await _request(
+        'GET', '/notifications/${Uri.encodeComponent(channel)}/${Uri.encodeComponent(id)}/delivery',
+        auth: true);
+    return DeliveryReport.fromJson((res['data'] as Map).cast<String, dynamic>());
+  }
+
+  /// Counts an open in the delivery report: call it when the user taps a notification
+  /// ([OpenSource.fcm], with `id` and `channel` from the message data) or opens one in your
+  /// in-app list ([OpenSource.inbox]).
+  Future<void> reportOpened(String channel, String id, {OpenSource source = OpenSource.inbox}) async {
+    await _request('POST', '/notifications/${Uri.encodeComponent(channel)}/${Uri.encodeComponent(id)}/opened',
+        body: {'source': source.name});
+  }
+
+  // ─── Webhooks (master API key only) ────────────────────────────────────────
+
+  Future<List<Webhook>> listWebhooks() async {
+    final res = await _request('GET', '/webhooks', auth: true);
+    return (res['data'] as List).map((w) => Webhook.fromJson((w as Map).cast<String, dynamic>())).toList();
+  }
+
+  /// Posts new notifications on [channels] (names, prefixes ending in `*`, or `*`) to Discord,
+  /// Slack or your server ([WebhookKind.json], signed with [Webhook.secret]).
+  Future<Webhook> createWebhook({
+    required String name,
+    required WebhookKind kind,
+    required String url,
+    List<String> channels = const ['*'],
+    List<NotificationType>? types,
+    bool enabled = true,
+  }) async {
+    final res = await _request('POST', '/webhooks',
+        body: {
+          'name': name,
+          'kind': kind.name,
+          'url': url,
+          'channels': channels,
+          if (types != null) 'types': types.map((t) => t.name).toList(),
+          'enabled': enabled,
+        },
+        auth: true);
+    return Webhook.fromJson((res['data'] as Map).cast<String, dynamic>());
+  }
+
+  Future<Webhook> getWebhook(String id) async {
+    final res = await _request('GET', '/webhooks/${Uri.encodeComponent(id)}', auth: true);
+    return Webhook.fromJson((res['data'] as Map).cast<String, dynamic>());
+  }
+
+  /// Changes a webhook. [allTypes] sends it every type again; [rotateSecret] makes a new secret.
+  Future<Webhook> updateWebhook(
+    String id, {
+    String? name,
+    String? url,
+    List<String>? channels,
+    List<NotificationType>? types,
+    bool allTypes = false,
+    bool? enabled,
+    bool rotateSecret = false,
+  }) async {
+    final res = await _request('PATCH', '/webhooks/${Uri.encodeComponent(id)}',
+        body: {
+          if (name != null) 'name': name,
+          if (url != null) 'url': url,
+          if (channels != null) 'channels': channels,
+          if (allTypes) 'types': null else if (types != null) 'types': types.map((t) => t.name).toList(),
+          if (enabled != null) 'enabled': enabled,
+          if (rotateSecret) 'rotateSecret': true,
+        },
+        auth: true);
+    return Webhook.fromJson((res['data'] as Map).cast<String, dynamic>());
+  }
+
+  Future<void> deleteWebhook(String id) async {
+    await _request('DELETE', '/webhooks/${Uri.encodeComponent(id)}', auth: true);
+  }
+
+  /// Sends a test message now.
+  Future<({bool delivered, int httpStatus, String? detail})> testWebhook(String id) async {
+    final res = await _request('POST', '/webhooks/${Uri.encodeComponent(id)}/test', auth: true);
+    final data = (res['data'] as Map).cast<String, dynamic>();
+    return (
+      delivered: data['delivered'] == true,
+      httpStatus: (data['httpStatus'] as num?)?.toInt() ?? 0,
+      detail: data['detail'] as String?,
+    );
+  }
+
   // ─── API keys (master API key only) ────────────────────────────────────────
 
   /// Creates a scoped key. [channels] holds exact names, prefixes ending in `*`
@@ -495,4 +589,31 @@ class NotificationClient {
 
   static List<Map<String, String>> _stringMaps(Object? list) =>
       ((list as List?) ?? const []).map((m) => (m as Map).map((k, v) => MapEntry('$k', '$v'))).toList();
+}
+
+/// Checks a request from a json webhook on your server: the raw [body] and the
+/// `X-Webhook-Timestamp` and `X-Webhook-Signature` headers. Requests older than
+/// [tolerance] are rejected (`Duration.zero` turns the age check off).
+bool verifyWebhook(
+  String secret,
+  String body,
+  String? timestamp,
+  String? signature, {
+  Duration tolerance = const Duration(minutes: 5),
+}) {
+  final ts = int.tryParse(timestamp?.trim() ?? '');
+  if (ts == null || secret.isEmpty || signature == null) return false;
+  if (tolerance > Duration.zero) {
+    final age = DateTime.now().millisecondsSinceEpoch ~/ 1000 - ts;
+    if (age.abs() > tolerance.inSeconds) return false;
+  }
+  final mac = crypto.Hmac(crypto.sha256, utf8.encode(secret)).convert(utf8.encode('$ts.$body'));
+  final expected = 'v1=$mac';
+  final given = signature.trim();
+  if (given.length != expected.length) return false;
+  var diff = 0;
+  for (var i = 0; i < expected.length; i++) {
+    diff |= expected.codeUnitAt(i) ^ given.codeUnitAt(i);
+  }
+  return diff == 0;
 }
