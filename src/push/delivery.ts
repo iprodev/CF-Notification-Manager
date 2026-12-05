@@ -35,7 +35,7 @@ export interface DeliveryCounts {
   failed: number;
   /** The device or subscription no longer existed and was removed. */
   removed: number;
-  /** Waiting for another attempt. */
+  /** Waiting for another attempt, or for its turn under a rate limit. */
   retrying: number;
   /** Times the notification was opened (reported by apps, the service worker or inboxes). */
   opened: number;
