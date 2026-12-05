@@ -1,0 +1,632 @@
+/**
+ * Push delivery (Web Push and Telegram) for the NotificationHub.
+ *
+ * Publishing a notification only adds one job row per kind (not one row per
+ * subscriber). The hub's alarm then works through the subscribers in small
+ * batches, so a channel with thousands of subscribers never exceeds the
+ * per-invocation subrequest limit and costs few storage writes.
+ */
+import { getPushSettings, type PushSettings } from '../config';
+import { base64UrlEncode } from '../lib/crypto';
+import { principalCanRead, type Notification, type Principal, type Scope, type Visibility } from '../types';
+import { classifyTelegram, telegramCall, telegramText, type TelegramOutcome } from './telegram';
+import { generateVapidKeys, sendWebPush, type PushOutcome, type VapidKeys } from './webpush';
+
+/** Sends per alarm run: below the free plan's 50 subrequests per invocation. */
+export const PUSH_BATCH = 40;
+/** Parallel sends (Workers allow 6 simultaneous connections). */
+const PARALLEL = 6;
+const MAX_ATTEMPTS = 5;
+/** Consecutive rejected messages before a Web Push subscription is dropped. */
+const MAX_FAILURES = 5;
+const MAX_PAYLOAD_BYTES = 3000;
+export const MAX_CHANNELS_PER_SUBSCRIPTION = 50;
+export const MAX_TELEGRAM_SUBSCRIPTIONS = 10_000;
+const DAY_MS = 86_400_000;
+
+export const PUSH_SCHEMA = `
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id TEXT PRIMARY KEY,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  key_id TEXT,
+  admin INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  last_success_at INTEGER,
+  failures INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS push_subscription_channels (
+  channel TEXT NOT NULL,
+  sub_id TEXT NOT NULL,
+  PRIMARY KEY (channel, sub_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS push_channels_by_sub ON push_subscription_channels (sub_id);
+CREATE TABLE IF NOT EXISTS telegram_subscriptions (
+  channel TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  title TEXT,
+  created_at INTEGER NOT NULL,
+  last_error TEXT,
+  PRIMARY KEY (channel, chat_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS telegram_by_chat ON telegram_subscriptions (chat_id);
+CREATE TABLE IF NOT EXISTS push_jobs (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,
+  notification_id TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  after TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_retries (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  notification_id TEXT NOT NULL,
+  attempts INTEGER NOT NULL,
+  next_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS push_retries_due ON push_retries (next_at);
+`;
+
+type Kind = 'webpush' | 'telegram';
+type Row = Record<string, SqlStorageValue>;
+
+interface SubscriptionRow extends Row {
+  id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  key_id: string | null;
+  admin: number;
+  last_success_at: number | null;
+  failures: number;
+}
+
+interface TelegramRow extends Row {
+  channel: string;
+  chat_id: string;
+  source: string;
+  title: string | null;
+  created_at: number;
+  last_error: string | null;
+}
+
+interface JobRow extends Row {
+  id: number;
+  kind: string;
+  notification_id: string;
+  channel: string;
+  after: string;
+}
+
+interface RetryRow extends Row {
+  id: number;
+  kind: string;
+  target: string;
+  channel: string;
+  notification_id: string;
+  attempts: number;
+}
+
+export interface WebPushSubscribeInput {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  channels: string[];
+  /** The scoped key used, if any: private channels are checked against it at delivery. */
+  keyId: string | null;
+  admin: boolean;
+}
+
+export type WebPushSubscribeResult =
+  { ok: true; id: string; channels: string[]; missing: string[] } | { ok: false; code: 'LIMIT' };
+
+export interface TelegramSubscription {
+  channel: string;
+  chatId: string;
+  source: 'admin' | 'bot';
+  title: string | null;
+  createdAt: number;
+  lastError: string | null;
+}
+
+export interface PushStats {
+  webPush: { enabled: boolean; subscriptions: number; byChannel: { channel: string; subscribers: number }[] };
+  telegram: { enabled: boolean; botUsername: string | null; chats: number; subscriptions: number };
+  pending: { jobs: number; retries: number };
+}
+
+/** Storage and sending; the hub owns the transactions and the alarm. */
+export class PushService {
+  /** Outgoing HTTP; tests replace it. */
+  fetch: typeof fetch = (input, init) => fetch(input, init);
+  private readonly settings: PushSettings;
+  private vapidCache: VapidKeys | null = null;
+  private readonly authCache = new Map<string, { value: string; until: number }>();
+
+  constructor(
+    private readonly sql: SqlStorage,
+    env: Env,
+    private readonly meta: { get(key: string): string | null; set(key: string, value: string): void },
+    private readonly channelVisibility: (names: string[]) => Map<string, Visibility>,
+  ) {
+    this.settings = getPushSettings(env);
+  }
+
+  private all<T extends Row>(query: string, ...params: unknown[]): T[] {
+    return this.sql.exec<T>(query, ...params).toArray();
+  }
+
+  private first<T extends Row>(query: string, ...params: unknown[]): T | null {
+    return this.all<T>(query, ...params)[0] ?? null;
+  }
+
+  get telegramEnabled(): boolean {
+    return this.settings.telegramBotToken.length > 0;
+  }
+
+  // ─── VAPID ──────────────────────────────────────────────────────────────────
+
+  /** The VAPID key pair, created on first use and kept in storage. */
+  async vapid(): Promise<VapidKeys> {
+    if (this.vapidCache) return this.vapidCache;
+    const stored = this.meta.get('vapid');
+    if (stored) return (this.vapidCache = JSON.parse(stored) as VapidKeys);
+    const keys = await generateVapidKeys();
+    // Another request may have created keys while this one awaited.
+    const raced = this.meta.get('vapid');
+    if (raced) return (this.vapidCache = JSON.parse(raced) as VapidKeys);
+    this.meta.set('vapid', JSON.stringify(keys));
+    return (this.vapidCache = keys);
+  }
+
+  /** Remembers the deployment origin, used as the VAPID subject when PUSH_CONTACT is not set. */
+  rememberOrigin(origin: string): void {
+    if (/^https?:\/\//.test(origin) && this.meta.get('origin') !== origin) this.meta.set('origin', origin);
+  }
+
+  private subject(): string {
+    return this.settings.contact || this.meta.get('origin') || 'mailto:admin@example.invalid';
+  }
+
+  // ─── Web Push subscriptions ─────────────────────────────────────────────────
+
+  subscribeWebPush(input: WebPushSubscribeInput, now: number): WebPushSubscribeResult {
+    const existing = this.first<{ id: string }>('SELECT id FROM push_subscriptions WHERE endpoint = ?', input.endpoint);
+    if (!existing) {
+      const count = this.first<{ n: number }>('SELECT COUNT(*) AS n FROM push_subscriptions')?.n ?? 0;
+      if (count >= this.settings.maxSubscriptions) return { ok: false, code: 'LIMIT' };
+    }
+    const id = existing?.id ?? `ps_${base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)))}`;
+    this.sql.exec(
+      `INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, key_id, admin, created_at, failures)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+       ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth,
+         key_id = excluded.key_id, admin = excluded.admin, failures = 0`,
+      id,
+      input.endpoint,
+      input.p256dh,
+      input.auth,
+      input.keyId,
+      input.admin ? 1 : 0,
+      now,
+    );
+    const channels = [...new Set(input.channels)].sort();
+    this.sql.exec('DELETE FROM push_subscription_channels WHERE sub_id = ?', id);
+    for (const channel of channels) {
+      this.sql.exec('INSERT INTO push_subscription_channels (channel, sub_id) VALUES (?, ?)', channel, id);
+    }
+    const sub = this.first<SubscriptionRow>('SELECT * FROM push_subscriptions WHERE id = ?', id)!;
+    const visibility = this.channelVisibility(channels);
+    const keys = new Map<string, Principal | null>();
+    const missing = channels.filter(
+      (ch) => !visibility.has(ch) || !this.canReceive(sub, ch, visibility.get(ch)!, keys, now),
+    );
+    return { ok: true, id, channels, missing };
+  }
+
+  unsubscribeWebPush(endpoint: string): boolean {
+    const sub = this.first<{ id: string }>('SELECT id FROM push_subscriptions WHERE endpoint = ?', endpoint);
+    if (!sub) return false;
+    this.deleteSubscription(sub.id);
+    return true;
+  }
+
+  private deleteSubscription(id: string): void {
+    this.sql.exec('DELETE FROM push_subscription_channels WHERE sub_id = ?', id);
+    this.sql.exec('DELETE FROM push_subscriptions WHERE id = ?', id);
+  }
+
+  /** Can this subscription receive a notification of this channel? */
+  private canReceive(
+    sub: SubscriptionRow,
+    channel: string,
+    visibility: Visibility,
+    keys: Map<string, Principal | null>,
+    now: number,
+  ): boolean {
+    if (visibility === 'public' || sub.admin === 1) return true;
+    if (!sub.key_id) return false;
+    if (!keys.has(sub.key_id)) {
+      const key = this.first<{
+        scopes: string;
+        channels: string;
+        expires_at: number | null;
+        revoked_at: number | null;
+      }>('SELECT scopes, channels, expires_at, revoked_at FROM api_keys WHERE id = ?', sub.key_id);
+      const valid = key && key.revoked_at === null && (key.expires_at === null || key.expires_at > now);
+      keys.set(
+        sub.key_id,
+        valid
+          ? {
+              kind: 'key',
+              keyId: sub.key_id,
+              name: '',
+              scopes: JSON.parse(key.scopes) as Scope[],
+              channels: JSON.parse(key.channels) as string[],
+              expiresAt: key.expires_at,
+              tokenHash: '',
+            }
+          : null,
+      );
+    }
+    return principalCanRead(keys.get(sub.key_id) ?? null, channel, 'private');
+  }
+
+  // ─── Telegram subscriptions ─────────────────────────────────────────────────
+
+  addTelegram(
+    channel: string,
+    chatId: string,
+    source: 'admin' | 'bot',
+    title: string | null,
+    now: number,
+  ): 'added' | 'exists' | 'limit' {
+    if (this.first('SELECT 1 AS x FROM telegram_subscriptions WHERE channel = ? AND chat_id = ?', channel, chatId)) {
+      // An owner link wins over a bot subscription (bot subscriptions are removed when the chat blocks the bot).
+      if (source === 'admin') {
+        this.sql.exec(
+          "UPDATE telegram_subscriptions SET source = 'admin', title = COALESCE(?, title) WHERE channel = ? AND chat_id = ?",
+          title,
+          channel,
+          chatId,
+        );
+      }
+      return 'exists';
+    }
+    const total = this.first<{ n: number }>('SELECT COUNT(*) AS n FROM telegram_subscriptions')?.n ?? 0;
+    const perChat =
+      this.first<{ n: number }>('SELECT COUNT(*) AS n FROM telegram_subscriptions WHERE chat_id = ?', chatId)?.n ?? 0;
+    if (total >= MAX_TELEGRAM_SUBSCRIPTIONS || perChat >= MAX_CHANNELS_PER_SUBSCRIPTION) return 'limit';
+    this.sql.exec(
+      'INSERT INTO telegram_subscriptions (channel, chat_id, source, title, created_at) VALUES (?, ?, ?, ?, ?)',
+      channel,
+      chatId,
+      source,
+      title,
+      now,
+    );
+    return 'added';
+  }
+
+  removeTelegram(channel: string, chatId: string): boolean {
+    const had = this.first(
+      'SELECT 1 AS x FROM telegram_subscriptions WHERE channel = ? AND chat_id = ?',
+      channel,
+      chatId,
+    );
+    this.sql.exec('DELETE FROM telegram_subscriptions WHERE channel = ? AND chat_id = ?', channel, chatId);
+    return had !== null;
+  }
+
+  /** Removes every subscription of a chat; returns how many. */
+  removeTelegramChat(chatId: string): number {
+    const n =
+      this.first<{ n: number }>('SELECT COUNT(*) AS n FROM telegram_subscriptions WHERE chat_id = ?', chatId)?.n ?? 0;
+    this.sql.exec('DELETE FROM telegram_subscriptions WHERE chat_id = ?', chatId);
+    return n;
+  }
+
+  listTelegram(chatId?: string): TelegramSubscription[] {
+    const rows = chatId
+      ? this.all<TelegramRow>('SELECT * FROM telegram_subscriptions WHERE chat_id = ? ORDER BY channel', chatId)
+      : this.all<TelegramRow>('SELECT * FROM telegram_subscriptions ORDER BY channel, chat_id');
+    return rows.map((r) => ({
+      channel: r.channel,
+      chatId: r.chat_id,
+      source: r.source === 'admin' ? 'admin' : 'bot',
+      title: r.title,
+      createdAt: r.created_at,
+      lastError: r.last_error,
+    }));
+  }
+
+  /** Drops subscriptions of a deleted channel. */
+  forgetChannel(channel: string): void {
+    const subs = this.all<{ sub_id: string }>(
+      'SELECT sub_id FROM push_subscription_channels WHERE channel = ?',
+      channel,
+    );
+    this.sql.exec('DELETE FROM push_subscription_channels WHERE channel = ?', channel);
+    for (const { sub_id } of subs) {
+      if (!this.first('SELECT 1 AS x FROM push_subscription_channels WHERE sub_id = ? LIMIT 1', sub_id)) {
+        this.sql.exec('DELETE FROM push_subscriptions WHERE id = ?', sub_id);
+      }
+    }
+    this.sql.exec('DELETE FROM telegram_subscriptions WHERE channel = ?', channel);
+  }
+
+  stats(): PushStats {
+    const count = (q: string) => this.first<{ n: number }>(q)?.n ?? 0;
+    return {
+      webPush: {
+        enabled: true,
+        subscriptions: count('SELECT COUNT(*) AS n FROM push_subscriptions'),
+        byChannel: this.all<{ channel: string; subscribers: number }>(
+          'SELECT channel, COUNT(*) AS subscribers FROM push_subscription_channels GROUP BY channel ORDER BY channel',
+        ),
+      },
+      telegram: {
+        enabled: this.telegramEnabled,
+        botUsername: this.meta.get('telegram_bot'),
+        chats: count('SELECT COUNT(DISTINCT chat_id) AS n FROM telegram_subscriptions'),
+        subscriptions: count('SELECT COUNT(*) AS n FROM telegram_subscriptions'),
+      },
+      pending: {
+        jobs: count('SELECT COUNT(*) AS n FROM push_jobs'),
+        retries: count('SELECT COUNT(*) AS n FROM push_retries'),
+      },
+    };
+  }
+
+  // ─── Jobs ───────────────────────────────────────────────────────────────────
+
+  /** Called inside the publish transaction. Returns true when something was queued. */
+  enqueue(notifications: Pick<Notification, 'id' | 'channel'>[], now: number): boolean {
+    let queued = false;
+    for (const n of notifications) {
+      if (this.first('SELECT 1 AS x FROM push_subscription_channels WHERE channel = ? LIMIT 1', n.channel)) {
+        this.addJob('webpush', n, now);
+        queued = true;
+      }
+      if (
+        this.telegramEnabled &&
+        this.first('SELECT 1 AS x FROM telegram_subscriptions WHERE channel = ? LIMIT 1', n.channel)
+      ) {
+        this.addJob('telegram', n, now);
+        queued = true;
+      }
+    }
+    return queued;
+  }
+
+  private addJob(kind: Kind, n: Pick<Notification, 'id' | 'channel'>, now: number): void {
+    this.sql.exec(
+      'INSERT INTO push_jobs (kind, notification_id, channel, created_at) VALUES (?, ?, ?, ?)',
+      kind,
+      n.id,
+      n.channel,
+      now,
+    );
+  }
+
+  /** When the alarm should run next for push work (null: nothing pending). */
+  nextDueAt(now: number): number | null {
+    if (this.first('SELECT 1 AS x FROM push_jobs LIMIT 1')) return now;
+    return this.first<{ t: number | null }>('SELECT MIN(next_at) AS t FROM push_retries')?.t ?? null;
+  }
+
+  // ─── Delivery ───────────────────────────────────────────────────────────────
+
+  /** Sends up to PUSH_BATCH messages: due retries first, then queued jobs in order. */
+  async deliver(now = Date.now()): Promise<{ sent: number; attempted: number }> {
+    let budget = PUSH_BATCH;
+    const counters = { sent: 0, attempted: 0 };
+    const keys = new Map<string, Principal | null>();
+
+    const retries = this.all<RetryRow>(
+      'SELECT * FROM push_retries WHERE next_at <= ? ORDER BY next_at LIMIT ?',
+      now,
+      budget,
+    );
+    for (const r of retries) this.sql.exec('DELETE FROM push_retries WHERE id = ?', r.id);
+    budget -= retries.length;
+    await this.parallel(retries, async (r) => {
+      const n = this.notification(r.notification_id, now);
+      if (!n) return;
+      const visibility = this.channelVisibility([r.channel]).get(r.channel);
+      if (!visibility) return;
+      await this.sendOne(r.kind as Kind, r.target, n, visibility, r.attempts, keys, now, counters);
+    });
+
+    while (budget > 0) {
+      const job = this.first<JobRow>('SELECT * FROM push_jobs ORDER BY id LIMIT 1');
+      if (!job) break;
+      const n = this.notification(job.notification_id, now);
+      const visibility = this.channelVisibility([job.channel]).get(job.channel);
+      const targets = n && visibility ? this.targets(job.kind as Kind, job.channel, job.after, budget) : [];
+      if (targets.length < budget) {
+        this.sql.exec('DELETE FROM push_jobs WHERE id = ?', job.id);
+      } else {
+        this.sql.exec('UPDATE push_jobs SET after = ? WHERE id = ?', targets[targets.length - 1], job.id);
+      }
+      if (targets.length === 0) continue;
+      budget -= targets.length;
+      await this.parallel(targets, (target) =>
+        this.sendOne(job.kind as Kind, target, n!, visibility!, 0, keys, now, counters),
+      );
+    }
+    return counters;
+  }
+
+  private targets(kind: Kind, channel: string, after: string, limit: number): string[] {
+    const q =
+      kind === 'webpush'
+        ? 'SELECT sub_id AS t FROM push_subscription_channels WHERE channel = ? AND sub_id > ? ORDER BY sub_id LIMIT ?'
+        : 'SELECT chat_id AS t FROM telegram_subscriptions WHERE channel = ? AND chat_id > ? ORDER BY chat_id LIMIT ?';
+    return this.all<{ t: string }>(q, channel, after, limit).map((r) => r.t);
+  }
+
+  private notification(id: string, now: number): Notification | null {
+    const r = this.first<Row>('SELECT * FROM notifications WHERE id = ? AND expires_at > ?', id, now);
+    if (!r) return null;
+    const n: Notification = {
+      id: r.id as string,
+      channel: r.channel as string,
+      title: r.title as string,
+      body: r.body as string,
+      bodyText: r.body_text as string,
+      type: r.type as Notification['type'],
+      createdAt: r.created_at as number,
+      updatedAt: r.updated_at as number,
+      expiresAt: r.expires_at as number,
+    };
+    if (r.url !== null) n.url = r.url as string;
+    return n;
+  }
+
+  private async parallel<T>(items: T[], fn: (item: T) => Promise<void>): Promise<void> {
+    for (let i = 0; i < items.length; i += PARALLEL) {
+      await Promise.all(items.slice(i, i + PARALLEL).map((item) => fn(item).catch(() => {})));
+    }
+  }
+
+  private async sendOne(
+    kind: Kind,
+    target: string,
+    n: Notification,
+    visibility: Visibility,
+    attempts: number,
+    keys: Map<string, Principal | null>,
+    now: number,
+    counters: { sent: number; attempted: number },
+  ): Promise<void> {
+    let outcome: PushOutcome | TelegramOutcome;
+    if (kind === 'webpush') {
+      const sub = this.first<SubscriptionRow>('SELECT * FROM push_subscriptions WHERE id = ?', target);
+      if (
+        !sub ||
+        !this.subscribed('webpush', target, n.channel) ||
+        !this.canReceive(sub, n.channel, visibility, keys, now)
+      ) {
+        return;
+      }
+      counters.attempted++;
+      outcome = await sendWebPush(sub, webPushPayload(n), {
+        vapid: await this.vapid(),
+        subject: this.subject(),
+        ttlSeconds: (n.expiresAt - now) / 1000,
+        urgency: n.type === 'error' || n.type === 'warning' ? 'high' : 'normal',
+        fetch: this.fetch,
+        authCache: this.authCache,
+      });
+      this.afterWebPush(sub, outcome, now);
+    } else {
+      const row = this.first<TelegramRow>(
+        'SELECT * FROM telegram_subscriptions WHERE channel = ? AND chat_id = ?',
+        n.channel,
+        target,
+      );
+      // Chats that subscribed through the bot only ever get public channels.
+      if (!row || !this.telegramEnabled || (visibility === 'private' && row.source !== 'admin')) return;
+      counters.attempted++;
+      const res = await telegramCall(
+        this.settings.telegramBotToken,
+        'sendMessage',
+        { chat_id: target, text: telegramText(n), parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
+        this.fetch,
+      );
+      outcome = classifyTelegram(res);
+      this.afterTelegram(row, outcome);
+    }
+
+    if (outcome.status === 'sent') counters.sent++;
+    if (outcome.status === 'retry' && attempts + 1 < MAX_ATTEMPTS) {
+      const backoff = Math.max(outcome.retryAfterSeconds ?? 0, 30 * 2 ** attempts) * 1000;
+      this.addRetry(kind, target, n, attempts + 1, now + backoff);
+    }
+    if (outcome.status === 'migrated') this.addRetry(kind, outcome.chatId, n, attempts + 1, now);
+  }
+
+  private subscribed(kind: Kind, target: string, channel: string): boolean {
+    return kind === 'webpush'
+      ? this.first(
+          'SELECT 1 AS x FROM push_subscription_channels WHERE channel = ? AND sub_id = ?',
+          channel,
+          target,
+        ) !== null
+      : true;
+  }
+
+  private addRetry(kind: Kind, target: string, n: Notification, attempts: number, nextAt: number): void {
+    this.sql.exec(
+      'INSERT INTO push_retries (kind, target, channel, notification_id, attempts, next_at) VALUES (?, ?, ?, ?, ?, ?)',
+      kind,
+      target,
+      n.channel,
+      n.id,
+      attempts,
+      nextAt,
+    );
+  }
+
+  private afterWebPush(sub: SubscriptionRow, outcome: PushOutcome, now: number): void {
+    if (outcome.status === 'sent') {
+      // Only write when something changed, so a large fan-out does not cost one write per subscriber.
+      if (sub.failures > 0 || sub.last_success_at === null || now - sub.last_success_at > DAY_MS) {
+        this.sql.exec('UPDATE push_subscriptions SET failures = 0, last_success_at = ? WHERE id = ?', now, sub.id);
+      }
+    } else if (outcome.status === 'gone' || (outcome.status === 'failed' && sub.failures + 1 >= MAX_FAILURES)) {
+      this.deleteSubscription(sub.id);
+    } else if (outcome.status === 'failed') {
+      this.sql.exec('UPDATE push_subscriptions SET failures = failures + 1 WHERE id = ?', sub.id);
+    }
+  }
+
+  private afterTelegram(row: TelegramRow, outcome: TelegramOutcome): void {
+    if (outcome.status === 'sent') {
+      if (row.last_error !== null) {
+        this.sql.exec('UPDATE telegram_subscriptions SET last_error = NULL WHERE chat_id = ?', row.chat_id);
+      }
+    } else if (outcome.status === 'migrated') {
+      // A group became a supergroup: keep its subscriptions under the new id.
+      this.sql.exec(
+        'UPDATE OR REPLACE telegram_subscriptions SET chat_id = ? WHERE chat_id = ?',
+        outcome.chatId,
+        row.chat_id,
+      );
+    } else if (outcome.status === 'gone' && row.source === 'bot') {
+      this.sql.exec("DELETE FROM telegram_subscriptions WHERE chat_id = ? AND source = 'bot'", row.chat_id);
+      this.setTelegramError(row.chat_id, outcome.detail);
+    } else if (outcome.status === 'gone' || outcome.status === 'failed') {
+      this.setTelegramError(row.chat_id, outcome.detail);
+    }
+  }
+
+  private setTelegramError(chatId: string, detail: string): void {
+    this.sql.exec('UPDATE telegram_subscriptions SET last_error = ? WHERE chat_id = ?', detail.slice(0, 300), chatId);
+  }
+
+  /** Removes stale retries and jobs (their notifications expired long ago). */
+  purge(now: number): void {
+    this.sql.exec('DELETE FROM push_retries WHERE next_at < ?', now - DAY_MS);
+    this.sql.exec('DELETE FROM push_jobs WHERE created_at < ?', now - 7 * DAY_MS);
+  }
+}
+
+/** The JSON a service worker receives; kept well under the 4 KB record limit. */
+export function webPushPayload(n: Notification): Uint8Array {
+  const encoder = new TextEncoder();
+  const base = { id: n.id, channel: n.channel, title: n.title, type: n.type, url: n.url, createdAt: n.createdAt };
+  let body = n.bodyText.slice(0, 1500);
+  let bytes = encoder.encode(JSON.stringify({ ...base, body }));
+  while (bytes.length > MAX_PAYLOAD_BYTES && body.length > 0) {
+    body = body.slice(0, Math.floor(body.length * 0.8));
+    bytes = encoder.encode(JSON.stringify({ ...base, body: body + '…' }));
+  }
+  return bytes;
+}

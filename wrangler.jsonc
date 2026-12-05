@@ -35,6 +35,11 @@
     "PUBLIC_RATE_LIMIT_PER_MINUTE": "120",
     "ADMIN_CORS_ORIGINS": "",
     // "public" or "private": visibility of channels created automatically by /notify and /broadcast.
-    "DEFAULT_CHANNEL_VISIBILITY": "public"
+    "DEFAULT_CHANNEL_VISIBILITY": "public",
+    // Web Push: contact for push services (mailto: or https:). Empty uses this deployment's URL.
+    "PUSH_CONTACT": "",
+    "MAX_PUSH_SUBSCRIPTIONS": "10000",
+    // Extra push service hosts (comma-separated) besides FCM, Mozilla, Apple and Windows.
+    "PUSH_ALLOWED_HOSTS": ""
   }
 }

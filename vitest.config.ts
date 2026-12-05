@@ -9,6 +9,7 @@ export default defineConfig({
         bindings: {
           UI_PASSWORD: 'test-password-123',
           API_KEY: 'test-api-key-123',
+          TELEGRAM_BOT_TOKEN: '123456:test-bot-token',
         },
       },
     }),

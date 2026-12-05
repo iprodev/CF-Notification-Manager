@@ -57,6 +57,7 @@ function notifApp() {
     showNewChannel: false,
     showEdit: false,
     showKeys: false,
+    showPush: false,
 
     sendForm: { channels: '', all: false, title: '', type: 'info', ttl: '', url: '', data: '' },
     newChannelForm: { name: '', visibility: 'public' },
@@ -68,6 +69,17 @@ function notifApp() {
     keySubmitting: false,
     keyForm: { name: '', read: true, publish: false, manage: false, channels: '', expiresInDays: '' },
     createdKey: null, // { name, token } shown once after creation
+
+    // Push
+    push: { supported: false, permission: 'default', subscribed: false, channels: [] },
+    pushChannels: [],
+    pushBusy: false,
+    pushStats: null,
+    telegram: { enabled: false, botUsername: null, subscriptions: [] },
+    tgForm: { channel: '', chatId: '' },
+    tgBusy: false,
+    isIos: /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1),
+    isStandalone: window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true,
 
     toasts: [],
     deleteConfirm: {},
@@ -441,6 +453,123 @@ function notifApp() {
       } catch (e) {
         this.fail(e, 'Failed to change visibility');
       }
+    },
+
+    // ── Push ──────────────────────────────────────────────────────────────
+
+    async sdkClient() {
+      var mod = await import('/sdk/NotificationClient.js');
+      // The session token makes this an owner subscription, so private channels are included.
+      return new mod.NotificationClient(window.location.origin, { apiKey: this.authToken });
+    },
+
+    async openPush() {
+      this.showPush = true;
+      this.tgForm = { channel: this.selectedChannel || '', chatId: '' };
+      await Promise.all([this.loadPushDevice(), this.loadPushServer()]);
+    },
+
+    async loadPushDevice() {
+      try {
+        var client = await this.sdkClient();
+        this.push = await client.pushStatus({ serviceWorker: '/sw.js' });
+        var names = this.channels.map(function (c) { return c.name; });
+        this.pushChannels = this.push.subscribed
+          ? this.push.channels.filter(function (c) { return names.indexOf(c) >= 0; })
+          : names.slice(0, 50);
+      } catch (e) {
+        this.push = { supported: false, permission: 'unsupported', subscribed: false, channels: [] };
+      }
+    },
+
+    async loadPushServer() {
+      try {
+        var results = await Promise.all([this.api('GET', '/push/stats'), this.api('GET', '/telegram')]);
+        this.pushStats = results[0].data;
+        this.telegram = results[1].data;
+      } catch (e) {
+        this.fail(e, 'Failed to load push settings');
+      }
+    },
+
+    subscriberCount(channel) {
+      if (!this.pushStats) return 0;
+      var row = this.pushStats.webPush.byChannel.find(function (c) { return c.channel === channel; });
+      return row ? row.subscribers : 0;
+    },
+
+    async enablePush() {
+      if (this.pushBusy) return;
+      if (this.pushChannels.length === 0) return this.toast('Choose at least one channel', 'error');
+      this.pushBusy = true;
+      try {
+        var client = await this.sdkClient();
+        await client.subscribePush(this.pushChannels.slice(0, 50), { serviceWorker: '/sw.js' });
+        this.toast('Push notifications are on for this device');
+        await Promise.all([this.loadPushDevice(), this.loadPushServer()]);
+      } catch (e) {
+        this.toast(e && e.code === 'PERMISSION_DENIED' ? 'Notifications were not allowed' : (e && e.message) || 'Failed', 'error');
+      } finally {
+        this.pushBusy = false;
+      }
+    },
+
+    async disablePush() {
+      this.pushBusy = true;
+      try {
+        var client = await this.sdkClient();
+        await client.unsubscribePush({ serviceWorker: '/sw.js' });
+        this.toast('Push notifications are off for this device');
+        await Promise.all([this.loadPushDevice(), this.loadPushServer()]);
+      } catch (e) {
+        this.fail(e, 'Failed to turn off');
+      } finally {
+        this.pushBusy = false;
+      }
+    },
+
+    async setupTelegram() {
+      this.tgBusy = true;
+      try {
+        var json = await this.api('POST', '/telegram/setup');
+        this.toast('Bot @' + json.data.botUsername + ' is connected');
+        await this.loadPushServer();
+      } catch (e) {
+        this.fail(e, 'Failed to connect the bot');
+      } finally {
+        this.tgBusy = false;
+      }
+    },
+
+    async addTelegram() {
+      if (this.tgBusy) return;
+      var chatId = this.tgForm.chatId.trim();
+      if (!this.tgForm.channel || !chatId) return this.toast('Choose a channel and enter a chat id', 'error');
+      this.tgBusy = true;
+      try {
+        var json = await this.api('POST', '/telegram/subscriptions', { channel: this.tgForm.channel, chatId: chatId });
+        this.toast('"' + json.data.channel + '" now goes to ' + (json.data.title || json.data.chatId));
+        this.tgForm.chatId = '';
+        await this.loadPushServer();
+      } catch (e) {
+        this.fail(e, 'Failed to link the chat');
+      } finally {
+        this.tgBusy = false;
+      }
+    },
+
+    async removeTelegram(sub) {
+      try {
+        await this.api('DELETE', '/telegram/subscriptions/' + encodeURIComponent(sub.channel) + '/' + encodeURIComponent(sub.chatId));
+        this.toast('Removed');
+        await this.loadPushServer();
+      } catch (e) {
+        this.fail(e, 'Failed to remove');
+      }
+    },
+
+    subscribeLink(channel) {
+      return window.location.origin + '/subscribe/?channels=' + encodeURIComponent(channel);
     },
 
     // ── API keys ──────────────────────────────────────────────────────────

@@ -76,7 +76,7 @@ export const spec = {
   openapi: '3.1.0',
   info: {
     title: 'Notification Manager API',
-    version: '2.1.0',
+    version: '2.2.0',
     description:
       'Self-hosted notification API on Cloudflare Workers. Publish with an API key; read public channels without one. ' +
       'Private channels and scoped keys (read / publish / manage, limited to channel patterns) control who can do what. ' +
@@ -92,6 +92,7 @@ export const spec = {
     },
     { name: 'Publish', description: 'Send notifications (authenticated).' },
     { name: 'Manage', description: 'Edit and delete notifications and channels (authenticated).' },
+    { name: 'Push', description: 'Web Push (browsers, also on phones) and Telegram delivery.' },
     { name: 'Keys', description: 'Scoped API keys (master API key or panel session only).' },
     { name: 'Auth', description: 'Admin panel sessions.' },
     { name: 'Meta' },
@@ -441,6 +442,217 @@ export const spec = {
         },
       },
     },
+    '/push/config': {
+      get: {
+        tags: ['Push'],
+        operationId: 'pushConfig',
+        summary: 'What a page needs to subscribe: the VAPID public key and the Telegram bot',
+        description:
+          'Pass `webPush.publicKey` as `applicationServerKey` to `pushManager.subscribe()`. The key pair is created ' +
+          'automatically on first use.',
+        responses: {
+          200: ok({
+            type: 'object',
+            properties: {
+              webPush: { type: 'object', properties: { publicKey: { type: 'string', description: 'base64url' } } },
+              telegram: {
+                type: 'object',
+                properties: {
+                  enabled: { type: 'boolean' },
+                  botUsername: { type: ['string', 'null'] },
+                  link: { type: ['string', 'null'], description: 'https://t.me/<bot>' },
+                },
+              },
+            },
+          }),
+          429: errorRef('RateLimited'),
+        },
+      },
+    },
+    '/push/subscriptions': {
+      post: {
+        tags: ['Push'],
+        operationId: 'subscribePush',
+        summary: 'Subscribe a browser to channels (replaces its previous list)',
+        description:
+          'Send the browser `PushSubscription` (its `toJSON()`) and 1-50 channels. Public channels need no token. ' +
+          'Private channels need a token with read access; access is checked again at every delivery. ' +
+          '`meta.missing` lists channels that do not exist (yet) or that the token cannot read. Any origin may call this.',
+        security: optionalAuth,
+        requestBody: jsonBody(
+          {
+            type: 'object',
+            required: ['subscription', 'channels'],
+            additionalProperties: false,
+            properties: {
+              subscription: {
+                type: 'object',
+                required: ['endpoint', 'keys'],
+                properties: {
+                  endpoint: { type: 'string', format: 'uri', description: 'Must be a known push service.' },
+                  keys: {
+                    type: 'object',
+                    required: ['p256dh', 'auth'],
+                    properties: { p256dh: { type: 'string' }, auth: { type: 'string' } },
+                  },
+                },
+              },
+              channels: { type: 'array', items: ref('ChannelName'), minItems: 1, maxItems: 50 },
+            },
+          },
+          {
+            subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/…', keys: { p256dh: 'B…', auth: '…' } },
+            channels: ['my-shop'],
+          },
+        ),
+        responses: {
+          201: ok(
+            {
+              type: 'object',
+              properties: { id: { type: 'string' }, channels: { type: 'array', items: { type: 'string' } } },
+            },
+            { type: 'object', properties: { missing: { type: 'array', items: { type: 'string' } } } },
+            'Subscribed',
+          ),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          429: errorRef('RateLimited'),
+          503: {
+            description: 'MAX_PUSH_SUBSCRIPTIONS reached',
+            content: { 'application/json': { schema: ref('Error') } },
+          },
+        },
+      },
+    },
+    '/push/unsubscribe': {
+      post: {
+        tags: ['Push'],
+        operationId: 'unsubscribePush',
+        summary: 'Remove a browser subscription',
+        description: 'The endpoint URL is secret, so it is the only proof needed. Any origin may call this.',
+        requestBody: jsonBody(
+          {
+            type: 'object',
+            required: ['endpoint'],
+            additionalProperties: false,
+            properties: { endpoint: { type: 'string' } },
+          },
+          { endpoint: 'https://fcm.googleapis.com/fcm/send/…' },
+        ),
+        responses: {
+          200: ok({ type: 'object', properties: { unsubscribed: { type: 'boolean' } } }),
+          400: errorRef('BadRequest'),
+          429: errorRef('RateLimited'),
+        },
+      },
+    },
+    '/push/stats': {
+      get: {
+        tags: ['Push'],
+        operationId: 'pushStats',
+        summary: 'Subscriber counts and pending deliveries',
+        ...scoped('admin'),
+        responses: { 200: ok(ref('PushStats')), 401: errorRef('Unauthorized'), 403: errorRef('Forbidden') },
+      },
+    },
+    '/telegram': {
+      get: {
+        tags: ['Push'],
+        operationId: 'telegramStatus',
+        summary: 'Telegram bot status and every chat subscription',
+        ...scoped('admin'),
+        responses: {
+          200: ok({
+            type: 'object',
+            properties: {
+              enabled: { type: 'boolean' },
+              botUsername: { type: ['string', 'null'] },
+              subscriptions: { type: 'array', items: ref('TelegramSubscription') },
+            },
+          }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+        },
+      },
+    },
+    '/telegram/setup': {
+      post: {
+        tags: ['Push'],
+        operationId: 'telegramSetup',
+        summary: 'Connect the bot: set its webhook and command menu',
+        description: 'Needs the TELEGRAM_BOT_TOKEN secret. Run it once after setting or changing the token.',
+        ...scoped('admin'),
+        responses: {
+          200: ok({
+            type: 'object',
+            properties: { botUsername: { type: 'string' }, webhookUrl: { type: 'string' }, link: { type: 'string' } },
+          }),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          503: errorRef('NotConfigured'),
+        },
+      },
+    },
+    '/telegram/subscriptions': {
+      post: {
+        tags: ['Push'],
+        operationId: 'telegramLink',
+        summary: 'Send a channel to a Telegram chat',
+        description:
+          'The chat can be a group or channel the bot was added to, or a person who started the bot. `chatId` is ' +
+          'numeric (send /id to the bot to see it) or `@channelusername`. Private channels may be linked too.',
+        ...scoped('manage'),
+        requestBody: jsonBody(
+          {
+            type: 'object',
+            required: ['channel', 'chatId'],
+            additionalProperties: false,
+            properties: { channel: ref('ChannelName'), chatId: { type: ['string', 'integer'] } },
+          },
+          { channel: 'server-alerts', chatId: '-1001234567890' },
+        ),
+        responses: {
+          201: ok(ref('TelegramLink'), undefined, 'Linked'),
+          200: ok(ref('TelegramLink'), undefined, 'Already linked'),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          503: errorRef('NotConfigured'),
+        },
+      },
+    },
+    '/telegram/subscriptions/{channel}/{chatId}': {
+      delete: {
+        tags: ['Push'],
+        operationId: 'telegramUnlink',
+        summary: 'Stop sending a channel to a chat',
+        ...scoped('manage'),
+        parameters: [channelParam, { name: 'chatId', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: {
+          200: ok({ type: 'object', properties: { deleted: { const: true } } }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
+    },
+    '/telegram/webhook': {
+      post: {
+        tags: ['Push'],
+        operationId: 'telegramWebhook',
+        summary: 'Updates from Telegram (set up by POST /telegram/setup)',
+        description:
+          'Only Telegram calls this. Chats use the bot commands /subscribe, /unsubscribe, /list, /stop and /id; ' +
+          'in groups only administrators can change subscriptions. Bot subscriptions are limited to public channels.',
+        security: [{ telegramSecret: [] }],
+        'x-scope': 'webhook',
+        responses: {
+          200: { description: 'Handled (may contain a Bot API method call)' },
+          401: errorRef('Unauthorized'),
+        },
+      },
+    },
     '/keys': {
       get: {
         tags: ['Keys'],
@@ -567,6 +779,12 @@ export const spec = {
   },
   components: {
     securitySchemes: {
+      telegramSecret: {
+        type: 'apiKey',
+        in: 'header',
+        name: 'X-Telegram-Bot-Api-Secret-Token',
+        description: 'Derived from TELEGRAM_BOT_TOKEN and registered by POST /telegram/setup.',
+      },
       bearer: {
         type: 'http',
         scheme: 'bearer',
@@ -593,6 +811,59 @@ export const spec = {
         type: 'string',
         pattern: '^(\\*|[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|[a-z0-9][a-z0-9-]{0,62}\\*)$',
         description: 'A channel name, a prefix ending in * (user-* matches user-42), or * for every channel.',
+      },
+      PushStats: {
+        type: 'object',
+        properties: {
+          webPush: {
+            type: 'object',
+            properties: {
+              enabled: { type: 'boolean' },
+              subscriptions: { type: 'integer' },
+              byChannel: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: { channel: { type: 'string' }, subscribers: { type: 'integer' } },
+                },
+              },
+            },
+          },
+          telegram: {
+            type: 'object',
+            properties: {
+              enabled: { type: 'boolean' },
+              botUsername: { type: ['string', 'null'] },
+              chats: { type: 'integer' },
+              subscriptions: { type: 'integer' },
+            },
+          },
+          pending: { type: 'object', properties: { jobs: { type: 'integer' }, retries: { type: 'integer' } } },
+        },
+      },
+      TelegramSubscription: {
+        type: 'object',
+        properties: {
+          channel: { type: 'string' },
+          chatId: { type: 'string' },
+          source: {
+            type: 'string',
+            enum: ['admin', 'bot'],
+            description: 'Linked by the owner, or by a chat through the bot.',
+          },
+          title: { type: ['string', 'null'] },
+          createdAt: { type: 'integer' },
+          lastError: { type: ['string', 'null'] },
+        },
+      },
+      TelegramLink: {
+        type: 'object',
+        properties: {
+          channel: { type: 'string' },
+          chatId: { type: 'string' },
+          title: { type: ['string', 'null'] },
+          created: { type: 'boolean' },
+        },
       },
       ApiKey: {
         type: 'object',

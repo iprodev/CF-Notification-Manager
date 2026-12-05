@@ -5,6 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex" />
   <title>Notification Manager</title>
+  <meta name="theme-color" content="#4f46e5" />
+  <link rel="manifest" href="/admin/manifest.webmanifest" />
+  <link rel="icon" href="/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
   <script src="/admin/theme.js"></script>
   <link rel="stylesheet" href="/vendor/quill.snow.css" />
   <link rel="stylesheet" href="/admin/admin.css" />
@@ -75,6 +79,8 @@
                 class="bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white text-sm px-4 py-1.5 rounded-lg font-medium transition-colors">
           + Send
         </button>
+        <button @click="openPush()" title="Push notifications and Telegram"
+                class="text-gray-400 hover:text-white transition-colors p-1.5 rounded-lg hover:bg-gray-700 text-sm">Push</button>
         <button @click="openKeys()" title="API keys"
                 class="text-gray-400 hover:text-white transition-colors p-1.5 rounded-lg hover:bg-gray-700 text-sm">Keys</button>
         <a href="/docs/" target="_blank" rel="noopener"
@@ -504,6 +510,124 @@
           </button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Push modal -->
+  <div x-show="showPush" class="fixed inset-0 bg-black/50 z-40 flex items-center justify-center p-4" @click.self="showPush = false" @keydown.escape.window="showPush = false">
+    <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl w-full max-w-2xl max-h-full overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="push-title">
+      <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100 dark:border-gray-700">
+        <h2 id="push-title" class="text-base font-semibold text-gray-900 dark:text-gray-100">Push notifications</h2>
+        <button @click="showPush = false" aria-label="Close" class="text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors">✕</button>
+      </div>
+      <div class="px-6 py-5 space-y-6">
+
+        <!-- This device -->
+        <section class="space-y-3">
+          <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100">This device</h3>
+          <template x-if="isIos && !isStandalone">
+            <p class="text-sm rounded-lg bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-300 p-3">
+              On iPhone and iPad, push works only from the Home Screen: tap <strong>Share → Add to Home Screen</strong>,
+              open the panel from the new icon, sign in and turn push on there.
+            </p>
+          </template>
+          <template x-if="!push.supported && !(isIos && !isStandalone)">
+            <p class="text-sm text-gray-500 dark:text-gray-400">This browser cannot receive push notifications.</p>
+          </template>
+          <template x-if="push.supported">
+            <div class="space-y-3">
+              <p class="text-sm text-gray-600 dark:text-gray-400">
+                Get notifications from these channels on this device, even when the panel is closed. Private channels are included.
+              </p>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 max-h-48 overflow-y-auto rounded-lg border border-gray-200 dark:border-gray-700 p-3">
+                <template x-if="channels.length === 0">
+                  <p class="text-sm text-gray-400 dark:text-gray-500">No channels yet.</p>
+                </template>
+                <template x-for="ch in channels" :key="ch.name">
+                  <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300 min-w-0">
+                    <input type="checkbox" :value="ch.name" x-model="pushChannels" />
+                    <span class="truncate" x-text="ch.name"></span>
+                    <span class="text-xs text-gray-400 shrink-0" x-show="subscriberCount(ch.name) > 0" x-text="'· ' + subscriberCount(ch.name)" title="Browsers subscribed"></span>
+                  </label>
+                </template>
+              </div>
+              <div class="flex items-center gap-3 flex-wrap">
+                <button @click="enablePush()" :disabled="pushBusy"
+                        class="text-sm px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium disabled:opacity-50 transition-colors"
+                        x-text="push.subscribed ? 'Save channels' : 'Turn on push'"></button>
+                <button x-show="push.subscribed" @click="disablePush()" :disabled="pushBusy"
+                        class="text-sm px-4 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">Turn off</button>
+                <span class="text-xs" :class="push.subscribed ? 'text-green-600 dark:text-green-400' : 'text-gray-400'"
+                      x-text="push.subscribed ? 'On for ' + push.channels.length + ' channel(s)' : (push.permission === 'denied' ? 'Blocked in browser settings' : 'Off')"></span>
+              </div>
+            </div>
+          </template>
+          <template x-if="selectedChannel">
+            <p class="text-xs text-gray-500 dark:text-gray-400">
+              Share with readers: <a :href="subscribeLink(selectedChannel)" target="_blank" rel="noopener" class="text-indigo-500 hover:underline break-all" x-text="subscribeLink(selectedChannel)"></a>
+            </p>
+          </template>
+        </section>
+
+        <!-- Telegram -->
+        <section class="space-y-3 border-t border-gray-100 dark:border-gray-700 pt-5">
+          <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100">Telegram</h3>
+          <template x-if="!telegram.enabled">
+            <div class="text-sm text-gray-600 dark:text-gray-400 space-y-1">
+              <p>Create a bot with <a href="https://t.me/BotFather" target="_blank" rel="noopener" class="text-indigo-500 hover:underline">@BotFather</a>,
+                 then add its token as the <code>TELEGRAM_BOT_TOKEN</code> secret and deploy again.</p>
+            </div>
+          </template>
+          <template x-if="telegram.enabled">
+            <div class="space-y-3">
+              <div class="flex items-center gap-3 flex-wrap text-sm">
+                <span class="text-gray-700 dark:text-gray-300" x-text="telegram.botUsername ? 'Bot: @' + telegram.botUsername : 'The bot is not connected yet.'"></span>
+                <button @click="setupTelegram()" :disabled="tgBusy"
+                        class="text-xs px-3 py-1.5 rounded-lg border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50"
+                        x-text="telegram.botUsername ? 'Reconnect' : 'Connect bot'"></button>
+              </div>
+              <p class="text-xs text-gray-500 dark:text-gray-400">
+                Add the bot to a group or channel (or start a chat with it), send <code>/id</code> there and paste the number below.
+                Readers can also subscribe themselves to public channels with <code>/subscribe channel</code>.
+              </p>
+              <form @submit.prevent="addTelegram()" class="flex flex-col sm:flex-row gap-2">
+                <select x-model="tgForm.channel" aria-label="Channel" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
+                  <option value="">Channel…</option>
+                  <template x-for="ch in channels" :key="ch.name"><option :value="ch.name" x-text="ch.name"></option></template>
+                </select>
+                <input x-model="tgForm.chatId" type="text" placeholder="Chat id, e.g. -1001234567890" aria-label="Chat id" class="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-transparent" />
+                <button type="submit" :disabled="tgBusy" class="text-sm px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium disabled:opacity-50 shrink-0">Link</button>
+              </form>
+              <template x-if="telegram.subscriptions.length === 0">
+                <p class="text-sm text-gray-400 dark:text-gray-500">No chats yet.</p>
+              </template>
+              <div class="divide-y divide-gray-100 dark:divide-gray-700">
+                <template x-for="t in telegram.subscriptions" :key="t.channel + '|' + t.chatId">
+                  <div class="py-2 flex items-center gap-3 text-sm">
+                    <div class="flex-1 min-w-0">
+                      <span class="font-medium text-gray-900 dark:text-gray-100" x-text="t.channel"></span>
+                      <span class="text-gray-400">→</span>
+                      <span class="text-gray-700 dark:text-gray-300" dir="auto" x-text="t.title || t.chatId"></span>
+                      <span class="text-xs text-gray-400" x-text="t.source === 'bot' ? '(via bot)' : ''"></span>
+                      <template x-if="t.lastError"><p class="text-xs text-red-600 dark:text-red-400 truncate" x-text="t.lastError"></p></template>
+                    </div>
+                    <button @click="confirmAction('tg_' + t.channel + t.chatId, () => removeTelegram(t))"
+                            :class="deleteConfirm['tg_' + t.channel + t.chatId] ? 'bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400' : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'"
+                            class="text-xs px-2 py-1 rounded-lg transition-colors shrink-0 font-medium">
+                      <span x-text="deleteConfirm['tg_' + t.channel + t.chatId] ? 'Confirm?' : 'Remove'"></span>
+                    </button>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </template>
+        </section>
+
+        <template x-if="pushStats">
+          <p class="text-xs text-gray-400 dark:text-gray-500 border-t border-gray-100 dark:border-gray-700 pt-4"
+             x-text="pushStats.webPush.subscriptions + ' browser(s) and ' + pushStats.telegram.chats + ' Telegram chat(s) subscribed · ' + (pushStats.pending.jobs + pushStats.pending.retries) + ' delivery job(s) pending'"></p>
+        </template>
+      </div>
     </div>
   </div>
 

@@ -1,6 +1,6 @@
 {
   "name": "cf-notification-client",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Client for the Notification Manager API on Cloudflare Workers: incremental sync, publishing, no dependencies.",
   "type": "module",
   "main": "./NotificationClient.js",
@@ -11,7 +11,7 @@
       "default": "./NotificationClient.js"
     }
   },
-  "files": ["NotificationClient.js", "NotificationClient.d.ts", "README.md"],
+  "files": ["NotificationClient.js", "NotificationClient.d.ts", "push-sw.js", "README.md"],
   "engines": { "node": ">=18" },
   "sideEffects": false,
   "keywords": ["notifications", "cloudflare-workers", "sdk"],

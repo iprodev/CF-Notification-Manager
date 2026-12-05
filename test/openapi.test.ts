@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { spec } from '../docs/openapi.mjs';
 import { ROUTES } from '../src/index';
 
-const toOpenApiPath = (path: string) => path.replace(/:([a-z]+)/g, '{$1}');
+const toOpenApiPath = (path: string) => path.replace(/:([A-Za-z]+)/g, '{$1}');
 
 describe('OpenAPI spec', () => {
   const documented = new Set<string>();
