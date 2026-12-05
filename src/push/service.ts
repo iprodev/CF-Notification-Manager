@@ -1,5 +1,5 @@
 /**
- * Push delivery (Web Push and Telegram) for the NotificationHub.
+ * Push delivery (Web Push, FCM, Telegram and webhooks) for the NotificationHub.
  *
  * Publishing a notification only adds one job row per kind (not one row per
  * subscriber). The hub's alarm then works through the subscribers in small
@@ -19,7 +19,9 @@ import {
   type FcmOutcome,
   type ServiceAccount,
 } from './fcm';
+import { Tally, type Transport } from './delivery';
 import { classifyTelegram, telegramCall, telegramText, type TelegramOutcome } from './telegram';
+import { sendWebhook, WebhookStore, type WebhookSendResult } from './webhooks';
 import { generateVapidKeys, sendWebPush, type PushOutcome, type VapidKeys } from './webpush';
 
 /** Sends per alarm run: below the free plan's 50 subrequests per invocation. */
@@ -89,7 +91,7 @@ ALTER TABLE push_subscriptions ADD COLUMN platform TEXT;
 `;
 
 /** "webpush" jobs and retries cover every row of push_subscriptions (browsers and FCM devices). */
-type Kind = 'webpush' | 'telegram';
+type Kind = 'webpush' | 'telegram' | 'webhook';
 type Row = Record<string, SqlStorageValue>;
 
 interface SubscriptionRow extends Row {
@@ -162,6 +164,7 @@ export interface PushStats {
   webPush: { enabled: boolean; subscriptions: number; byChannel: { channel: string; subscribers: number }[] };
   fcm: { enabled: boolean; devices: number; byPlatform: Record<string, number> };
   telegram: { enabled: boolean; botUsername: string | null; chats: number; subscriptions: number };
+  webhooks: { total: number; enabled: number };
   pending: { jobs: number; retries: number };
 }
 
@@ -169,6 +172,7 @@ export interface PushStats {
 export class PushService {
   /** Outgoing HTTP; tests replace it. */
   fetch: typeof fetch = (input, init) => fetch(input, init);
+  readonly webhooks: WebhookStore;
   private readonly settings: PushSettings;
   private readonly serviceAccount: ServiceAccount | null;
   private fcmToken: AccessToken | null = null;
@@ -184,6 +188,7 @@ export class PushService {
   ) {
     this.settings = getPushSettings(env);
     this.serviceAccount = parseServiceAccount(this.settings.fcmServiceAccount);
+    this.webhooks = new WebhookStore(sql);
   }
 
   private all<T extends Row>(query: string, ...params: unknown[]): T[] {
@@ -420,6 +425,7 @@ export class PushService {
         chats: count('SELECT COUNT(DISTINCT chat_id) AS n FROM telegram_subscriptions'),
         subscriptions: count('SELECT COUNT(*) AS n FROM telegram_subscriptions'),
       },
+      webhooks: this.webhooks.stats(),
       pending: {
         jobs: count('SELECT COUNT(*) AS n FROM push_jobs'),
         retries: count('SELECT COUNT(*) AS n FROM push_retries'),
@@ -430,7 +436,7 @@ export class PushService {
   // ─── Jobs ───────────────────────────────────────────────────────────────────
 
   /** Called inside the publish transaction. Returns true when something was queued. */
-  enqueue(notifications: Pick<Notification, 'id' | 'channel'>[], now: number): boolean {
+  enqueue(notifications: Pick<Notification, 'id' | 'channel' | 'type'>[], now: number): boolean {
     let queued = false;
     for (const n of notifications) {
       if (this.first('SELECT 1 AS x FROM push_subscription_channels WHERE channel = ? LIMIT 1', n.channel)) {
@@ -442,6 +448,10 @@ export class PushService {
         this.first('SELECT 1 AS x FROM telegram_subscriptions WHERE channel = ? LIMIT 1', n.channel)
       ) {
         this.addJob('telegram', n, now);
+        queued = true;
+      }
+      if (this.webhooks.matching(n.channel, n.type).length > 0) {
+        this.addJob('webhook', n, now);
         queued = true;
       }
     }
@@ -471,6 +481,7 @@ export class PushService {
     let budget = PUSH_BATCH;
     const counters = { sent: 0, attempted: 0 };
     const keys = new Map<string, Principal | null>();
+    const tally = new Tally();
 
     const retries = this.all<RetryRow>(
       'SELECT * FROM push_retries WHERE next_at <= ? ORDER BY next_at LIMIT ?',
@@ -484,7 +495,7 @@ export class PushService {
       if (!n) return;
       const visibility = this.channelVisibility([r.channel]).get(r.channel);
       if (!visibility) return;
-      await this.sendOne(r.kind as Kind, r.target, n, visibility, r.attempts, keys, now, counters);
+      await this.sendOne(r.kind as Kind, r.target, n, visibility, r.attempts, keys, now, counters, tally);
     });
 
     while (budget > 0) {
@@ -492,7 +503,7 @@ export class PushService {
       if (!job) break;
       const n = this.notification(job.notification_id, now);
       const visibility = this.channelVisibility([job.channel]).get(job.channel);
-      const targets = n && visibility ? this.targets(job.kind as Kind, job.channel, job.after, budget) : [];
+      const targets = n && visibility ? this.targets(job.kind as Kind, n, job.after, budget) : [];
       if (targets.length < budget) {
         this.sql.exec('DELETE FROM push_jobs WHERE id = ?', job.id);
       } else {
@@ -501,18 +512,26 @@ export class PushService {
       if (targets.length === 0) continue;
       budget -= targets.length;
       await this.parallel(targets, (target) =>
-        this.sendOne(job.kind as Kind, target, n!, visibility!, 0, keys, now, counters),
+        this.sendOne(job.kind as Kind, target, n!, visibility!, 0, keys, now, counters, tally),
       );
     }
+    tally.flush(this.sql);
     return counters;
   }
 
-  private targets(kind: Kind, channel: string, after: string, limit: number): string[] {
+  private targets(kind: Kind, n: Notification, after: string, limit: number): string[] {
+    if (kind === 'webhook') {
+      return this.webhooks
+        .matching(n.channel, n.type)
+        .map((w) => w.id)
+        .filter((id) => id > after)
+        .slice(0, limit);
+    }
     const q =
       kind === 'webpush'
         ? 'SELECT sub_id AS t FROM push_subscription_channels WHERE channel = ? AND sub_id > ? ORDER BY sub_id LIMIT ?'
         : 'SELECT chat_id AS t FROM telegram_subscriptions WHERE channel = ? AND chat_id > ? ORDER BY chat_id LIMIT ?';
-    return this.all<{ t: string }>(q, channel, after, limit).map((r) => r.t);
+    return this.all<{ t: string }>(q, n.channel, after, limit).map((r) => r.t);
   }
 
   private notification(id: string, now: number): Notification | null {
@@ -530,6 +549,7 @@ export class PushService {
       expiresAt: r.expires_at as number,
     };
     if (r.url !== null) n.url = r.url as string;
+    if (r.data !== null) n.data = JSON.parse(r.data as string) as Notification['data'];
     return n;
   }
 
@@ -548,9 +568,21 @@ export class PushService {
     keys: Map<string, Principal | null>,
     now: number,
     counters: { sent: number; attempted: number },
+    tally: Tally,
   ): Promise<void> {
     let outcome: PushOutcome | TelegramOutcome;
-    if (kind === 'webpush') {
+    let transport: Transport;
+    if (kind === 'webhook') {
+      const hook = this.webhooks.get(target);
+      if (!hook || !this.webhooks.matching(n.channel, n.type).some((w) => w.id === target)) return;
+      counters.attempted++;
+      transport = 'webhook';
+      const sent = (await sendWebhook(hook, n, this.fetch, now)).outcome;
+      // A deleted webhook turns itself off; for the report it is a failed message.
+      outcome = sent.status === 'gone' ? { status: 'failed', detail: sent.detail } : sent;
+      const gaveUp = sent.status === 'retry' && attempts + 1 >= MAX_ATTEMPTS;
+      this.webhooks.recordOutcome(hook, gaveUp ? { status: 'failed', detail: sent.detail } : sent, now);
+    } else if (kind === 'webpush') {
       const sub = this.first<SubscriptionRow>('SELECT * FROM push_subscriptions WHERE id = ?', target);
       if (
         !sub ||
@@ -559,6 +591,7 @@ export class PushService {
       ) {
         return;
       }
+      transport = sub.kind === 'fcm' ? 'fcm' : 'webpush';
       if (sub.kind === 'fcm') {
         if (!this.serviceAccount) return; // FCM was turned off; keep the device for later
         counters.attempted++;
@@ -568,6 +601,7 @@ export class PushService {
           this.fcmToken = null;
           this.meta.set('fcm_token', '');
           if (attempts + 1 < MAX_ATTEMPTS) this.addRetry(kind, target, n, attempts + 1, now);
+          else tally.add(n.id, transport, 'failed');
           return;
         } else {
           outcome = fcm;
@@ -593,6 +627,7 @@ export class PushService {
       // Chats that subscribed through the bot only ever get public channels.
       if (!row || !this.telegramEnabled || (visibility === 'private' && row.source !== 'admin')) return;
       counters.attempted++;
+      transport = 'telegram';
       const res = await telegramCall(
         this.settings.telegramBotToken,
         'sendMessage',
@@ -603,12 +638,43 @@ export class PushService {
       this.afterTelegram(row, outcome);
     }
 
-    if (outcome.status === 'sent') counters.sent++;
-    if (outcome.status === 'retry' && attempts + 1 < MAX_ATTEMPTS) {
-      const backoff = Math.max(outcome.retryAfterSeconds ?? 0, 30 * 2 ** attempts) * 1000;
-      this.addRetry(kind, target, n, attempts + 1, now + backoff);
+    if (outcome.status === 'sent') {
+      counters.sent++;
+      tally.add(n.id, transport, 'sent');
+    } else if (outcome.status === 'retry') {
+      if (attempts + 1 < MAX_ATTEMPTS) {
+        const backoff = Math.max(outcome.retryAfterSeconds ?? 0, 30 * 2 ** attempts) * 1000;
+        this.addRetry(kind, target, n, attempts + 1, now + backoff);
+      } else {
+        tally.add(n.id, transport, 'failed');
+      }
+    } else if (outcome.status === 'migrated') {
+      this.addRetry(kind, outcome.chatId, n, attempts + 1, now);
+    } else if (outcome.status === 'gone' && kind === 'webpush') {
+      tally.add(n.id, transport, 'removed');
+    } else {
+      tally.add(n.id, transport, 'failed');
     }
-    if (outcome.status === 'migrated') this.addRetry(kind, outcome.chatId, n, attempts + 1, now);
+  }
+
+  /** Sends a sample message to a webhook now; the result is remembered but not counted as a failure. */
+  async testWebhook(id: string, now: number): Promise<WebhookSendResult | null> {
+    const hook = this.webhooks.get(id);
+    if (!hook) return null;
+    const sample = {
+      id: crypto.randomUUID(),
+      channel: hook.channels.find((c) => !c.includes('*')) ?? 'test',
+      title: 'Test notification',
+      body: '<p>Your webhook works.</p>',
+      bodyText: 'Your webhook works.',
+      type: 'success' as const,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: now + 3_600_000,
+    };
+    const result = await sendWebhook(hook, sample, this.fetch, now, 'webhook.test');
+    this.webhooks.recordTest(id, result.outcome, now);
+    return result;
   }
 
   private async sendToDevice(sub: SubscriptionRow, n: Notification, now: number): Promise<FcmOutcome> {

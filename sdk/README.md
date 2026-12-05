@@ -17,6 +17,8 @@ Official clients for the Notification Manager API. Each one covers the whole API
 
 **Templates and scheduling:** every SDK except WordPress can store templates, send with `template` + `vars`, and schedule notifications (once or repeating, time-zone aware).
 
+**Delivery reports and webhooks:** every SDK except WordPress reads delivery reports (`getDelivery`), reports opens (`reportOpened`), manages webhooks to Discord, Slack or your server, and checks signed webhook requests (`verifyWebhook`).
+
 **Real time:** the JavaScript, Dart/Flutter and Kotlin SDKs also have `live()`. It keeps a WebSocket to `/ws` open, so changes arrive instantly, reconnects with backoff and resumes from the cursor. The JavaScript version falls back to polling where WebSocket is not available. Server-side SDKs keep polling `/feed`, which suits processes that run from cron or start and stop often.
 
 All SDKs follow the same rules:

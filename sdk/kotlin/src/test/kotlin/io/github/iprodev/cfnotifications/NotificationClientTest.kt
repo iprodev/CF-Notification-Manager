@@ -236,4 +236,40 @@ class NotificationClientTest {
         assertTrue(admin.registerDevice(token, listOf(uniq()), DevicePlatform.IOS).id.startsWith("ps_"))
         assertTrue(admin.unregisterDevice(token))
     }
+
+    @Test
+    fun verifyWebhookChecksSignatureAndAge() {
+        val body = "{\"event\":\"webhook.test\",\"webhookId\":\"wh_1\"}"
+        val sig = "v1=1cd7bd9cb356ca83c08e98a2ff35196fc27ee87515a54432941cf5c4f20e461f"
+        assertTrue(verifyWebhook("whsec_test-secret", body, "1700000000", sig, toleranceSeconds = 0))
+        assertFalse(verifyWebhook("whsec_test-secret", "$body ", "1700000000", sig, toleranceSeconds = 0))
+        assertFalse(verifyWebhook("whsec_other", body, "1700000000", sig, toleranceSeconds = 0))
+        assertFalse(verifyWebhook("whsec_test-secret", body, "1700000000", sig))
+    }
+
+    @Test
+    fun deliveryAndWebhooks() = runBlocking {
+        if (base.isEmpty()) return@runBlocking println("skipped: NM_BASE_URL not set")
+        val admin = NotificationClient(base, apiKey = key)
+        val reader = NotificationClient(base)
+        val ch = uniq()
+        val n = admin.notify(NotifyInput(ch, "Report", "Body", format = "text"))
+        reader.reportOpened(ch, n.id)
+        reader.reportOpened(ch, n.id, OpenSource.FCM)
+        val report = admin.getDelivery(ch, n.id)
+        assertEquals(2, report.totals.opened)
+        assertEquals(1, report.transports.fcm.opened)
+
+        val hook = admin.createWebhook(WebhookInput("kt", WebhookKind.JSON, "https://hooks.example.org/kt", channels = listOf(ch)))
+        assertTrue(hook.secret!!.startsWith("whsec_"))
+        val updated = admin.updateWebhook(hook.id, types = listOf(NotificationType.ERROR), rotateSecret = true)
+        assertEquals(listOf(NotificationType.ERROR), updated.types)
+        assertTrue(updated.secret != hook.secret)
+        assertEquals(null, admin.updateWebhook(hook.id, allTypes = true).types)
+        assertTrue(admin.listWebhooks().any { it.id == hook.id })
+        admin.testWebhook(hook.id)
+        admin.deleteWebhook(hook.id)
+        val e = assertFailsWith<NotificationApiException> { admin.getWebhook(hook.id) }
+        assertEquals(404, e.status)
+    }
 }

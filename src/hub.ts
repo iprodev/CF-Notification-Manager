@@ -10,6 +10,14 @@ import {
   type WebPushSubscribeInput,
   type WebPushSubscribeResult,
 } from './push/service';
+import { DELIVERY_SCHEMA, deliveryReport, recordOpen, type DeliveryReport, type OpenSource } from './push/delivery';
+import {
+  WEBHOOKS_SCHEMA,
+  type Webhook,
+  type WebhookInput,
+  type WebhookPatch,
+  type WebhookSendResult,
+} from './push/webhooks';
 import {
   channelMatches,
   principalCanRead,
@@ -171,6 +179,8 @@ const MIGRATIONS: string[] = [
   PUSH_SCHEMA,
   // v4: FCM devices, templates, scheduled notifications
   DEVICE_SCHEMA + TEMPLATES_SCHEMA + SCHEDULED_SCHEMA,
+  // v5: delivery reports and outgoing webhooks
+  DELIVERY_SCHEMA + WEBHOOKS_SCHEMA,
 ];
 
 const KEY_TOUCH_INTERVAL_MS = 60 * 60_000;
@@ -1461,6 +1471,76 @@ export class NotificationHub extends DurableObject<Env> {
 
   async telegramBot(): Promise<string | null> {
     return this.push.stats().telegram.botUsername;
+  }
+
+  // ─── Delivery reports ───────────────────────────────────────────────────────
+
+  /** Null when the notification does not exist (or has expired). */
+  async deliveryReport(channel: string, id: string): Promise<DeliveryReport | null> {
+    if (
+      !this.first(
+        'SELECT 1 AS x FROM notifications WHERE id = ? AND channel = ? AND expires_at > ?',
+        id,
+        channel,
+        Date.now(),
+      )
+    ) {
+      return null;
+    }
+    return deliveryReport(this.sql, id, channel);
+  }
+
+  /** Counts one "opened" report. False when the notification does not exist or the caller may not read it. */
+  async recordOpen(
+    channel: string,
+    id: string,
+    source: OpenSource,
+    cred: ReaderCred = null,
+  ): Promise<ReadResult<boolean>> {
+    const principal = this.readerPrincipal(cred);
+    if (principal === 'invalid') return { ok: false, code: 'UNAUTHORIZED' };
+    if (!this.canReadChannel(principal, channel)) return { ok: true, value: false };
+    if (
+      !this.first(
+        'SELECT 1 AS x FROM notifications WHERE id = ? AND channel = ? AND expires_at > ?',
+        id,
+        channel,
+        Date.now(),
+      )
+    ) {
+      return { ok: true, value: false };
+    }
+    recordOpen(this.sql, id, source);
+    return { ok: true, value: true };
+  }
+
+  // ─── Webhooks ───────────────────────────────────────────────────────────────
+
+  async listWebhooks(): Promise<Webhook[]> {
+    return this.push.webhooks.list();
+  }
+
+  async getWebhook(id: string): Promise<Webhook | null> {
+    return this.push.webhooks.get(id);
+  }
+
+  /** Null when the limit is reached. */
+  async createWebhook(input: WebhookInput): Promise<Webhook | null> {
+    return this.push.webhooks.create(input, Date.now());
+  }
+
+  async updateWebhook(id: string, patch: WebhookPatch): Promise<Webhook | null> {
+    return this.push.webhooks.update(id, patch, Date.now());
+  }
+
+  async deleteWebhook(id: string): Promise<boolean> {
+    return this.push.webhooks.delete(id);
+  }
+
+  async testWebhook(id: string): Promise<{ result: WebhookSendResult; webhook: Webhook } | null> {
+    const result = await this.push.testWebhook(id, Date.now());
+    const webhook = this.push.webhooks.get(id);
+    return result && webhook ? { result, webhook } : null;
   }
 
   // ─── Housekeeping ───────────────────────────────────────────────────────────

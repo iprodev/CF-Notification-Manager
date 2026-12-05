@@ -77,3 +77,18 @@ let s = admin
     .await?;
 admin.cancel_scheduled(&s.id).await?;
 ```
+
+## Delivery reports and webhooks
+
+```rust
+use cf_notifications::{verify_webhook, NewWebhook, OpenSource, WebhookKind};
+
+let report = admin.get_delivery("my-shop", &id).await?;      // report.totals.sent, .opened …
+client.report_opened("my-shop", &id, OpenSource::Inbox).await?;
+
+let hook = admin
+    .create_webhook(&NewWebhook::new("Backend", WebhookKind::Json, "https://api.example.com/hooks/notifications"))
+    .await?;
+// keep hook.secret on your server; check each request with the raw body:
+let ok = verify_webhook(&secret, &body, timestamp_header, signature_header, Duration::from_secs(300));
+```

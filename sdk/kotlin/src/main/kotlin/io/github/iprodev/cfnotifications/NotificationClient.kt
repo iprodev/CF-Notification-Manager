@@ -307,6 +307,63 @@ public class NotificationClient(
         request("POST", url("push", "devices", "unregister"), buildJsonObject { put("token", JsonPrimitive(token)) })
             .getValue("data").jsonObject.getValue("unregistered").jsonPrimitive.content == "true"
 
+    // ─── Delivery reports ──────────────────────────────────────────────────────
+
+    /** Messages sent, failed, removed and retrying per transport, and the opens reported (publish access). */
+    public suspend fun getDelivery(channel: String, id: String): DeliveryReport =
+        json.decodeFromJsonElement(request("GET", url("notifications", channel, id, "delivery"), auth = true).getValue("data"))
+
+    /**
+     * Counts an open in the delivery report: call it when the user taps a notification
+     * ([OpenSource.FCM], with `id` and `channel` from the message data) or opens one in your
+     * in-app list ([OpenSource.INBOX]).
+     */
+    public suspend fun reportOpened(channel: String, id: String, source: OpenSource = OpenSource.INBOX) {
+        request("POST", url("notifications", channel, id, "opened"), buildJsonObject { put("source", json.encodeToJsonElement(source)) })
+    }
+
+    // ─── Webhooks (master API key only) ────────────────────────────────────────
+
+    public suspend fun listWebhooks(): List<Webhook> =
+        json.decodeFromJsonElement(ListSerializer(Webhook.serializer()), request("GET", url("webhooks"), auth = true).getValue("data"))
+
+    /** Posts new notifications to Discord, Slack or your server ([WebhookKind.JSON], signed with [Webhook.secret]). */
+    public suspend fun createWebhook(input: WebhookInput): Webhook =
+        json.decodeFromJsonElement(request("POST", url("webhooks"), json.encodeToJsonElement(input), auth = true).getValue("data"))
+
+    public suspend fun getWebhook(id: String): Webhook =
+        json.decodeFromJsonElement(request("GET", url("webhooks", id), auth = true).getValue("data"))
+
+    /** Changes a webhook. [allTypes] sends it every type again; [rotateSecret] makes a new signing secret. */
+    public suspend fun updateWebhook(
+        id: String,
+        name: String? = null,
+        url: String? = null,
+        channels: List<String>? = null,
+        types: List<NotificationType>? = null,
+        allTypes: Boolean = false,
+        enabled: Boolean? = null,
+        rotateSecret: Boolean = false,
+    ): Webhook {
+        val body = buildJsonObject {
+            name?.let { put("name", JsonPrimitive(it)) }
+            url?.let { put("url", JsonPrimitive(it)) }
+            channels?.let { put("channels", json.encodeToJsonElement(it)) }
+            if (allTypes) put("types", JsonNull) else types?.let { put("types", json.encodeToJsonElement(it)) }
+            enabled?.let { put("enabled", JsonPrimitive(it)) }
+            if (rotateSecret) put("rotateSecret", JsonPrimitive(true))
+        }
+        return json.decodeFromJsonElement(request("PATCH", this.url("webhooks", id), body, auth = true).getValue("data"))
+    }
+
+    public suspend fun deleteWebhook(id: String) {
+        request("DELETE", url("webhooks", id), auth = true)
+    }
+
+    /** Sends a test message now. */
+    public suspend fun testWebhook(id: String): WebhookTestResult =
+        json.decodeFromJsonElement(request("POST", url("webhooks", id, "test"), buildJsonObject {}, auth = true).getValue("data"))
+
     // ─── API keys (master API key only) ────────────────────────────────────────
 
     /**
@@ -395,7 +452,7 @@ public class NotificationClient(
     }
 
     public companion object {
-        public const val VERSION: String = "2.3.0"
+        public const val VERSION: String = "2.4.0"
         private val JSON_MEDIA = "application/json".toMediaType()
         private val sharedClient: OkHttpClient by lazy { OkHttpClient() }
 

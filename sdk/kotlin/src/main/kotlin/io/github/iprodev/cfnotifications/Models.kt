@@ -326,3 +326,99 @@ public class NotificationApiException(
     public val retryAfter: Int? = null,
     cause: Throwable? = null,
 ) : Exception("[$code] $message", cause)
+
+/** Counters of one transport in a [DeliveryReport]. */
+@Serializable
+public data class DeliveryCounts(
+    /** Accepted by the push service, Telegram or the webhook endpoint. */
+    val sent: Int = 0,
+    /** Rejected, or still failing after the last retry. */
+    val failed: Int = 0,
+    /** The device or subscription no longer existed and was removed. */
+    val removed: Int = 0,
+    /** Waiting for another attempt. */
+    val retrying: Int = 0,
+    /** Opens reported. */
+    val opened: Int = 0,
+)
+
+/** How a notification was delivered, per transport. */
+@Serializable
+public data class DeliveryReport(
+    val notificationId: String,
+    val channel: String,
+    /** "sending" while messages are queued or waiting for a retry, then "done". */
+    val status: String,
+    val totals: DeliveryCounts = DeliveryCounts(),
+    val transports: Transports = Transports(),
+) {
+    @Serializable
+    public data class Transports(
+        val webPush: DeliveryCounts = DeliveryCounts(),
+        val fcm: DeliveryCounts = DeliveryCounts(),
+        val telegram: DeliveryCounts = DeliveryCounts(),
+        val webhooks: DeliveryCounts = DeliveryCounts(),
+        /** Opens reported from lists in your UI. */
+        val inbox: DeliveryCounts = DeliveryCounts(),
+    )
+
+    public val done: Boolean get() = status == "done"
+}
+
+/** Where an open happened, for [NotificationClient.reportOpened]. */
+@Serializable
+public enum class OpenSource {
+    @SerialName("inbox") INBOX,
+    @SerialName("fcm") FCM,
+    @SerialName("webpush") WEBPUSH,
+}
+
+@Serializable
+public enum class WebhookKind {
+    @SerialName("discord") DISCORD,
+    @SerialName("slack") SLACK,
+    /** Your own server; requests are signed with [Webhook.secret] (see [verifyWebhook]). */
+    @SerialName("json") JSON,
+}
+
+/** Posts new notifications to Discord, Slack or your own server. */
+@Serializable
+public data class Webhook(
+    val id: String,
+    val name: String,
+    val kind: WebhookKind,
+    val url: String,
+    val channels: List<String>,
+    /** Null: every type. */
+    val types: List<NotificationType>? = null,
+    /** Signing secret (json webhooks only). */
+    val secret: String? = null,
+    val enabled: Boolean,
+    val failures: Int = 0,
+    val lastSuccessAt: Long? = null,
+    val lastError: String? = null,
+    val lastErrorAt: Long? = null,
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+)
+
+/** Input for [NotificationClient.createWebhook]. */
+@Serializable
+public data class WebhookInput(
+    val name: String,
+    val kind: WebhookKind,
+    val url: String,
+    /** Channel names, prefixes ending in "*", or "*" (default every channel). */
+    val channels: List<String>? = null,
+    /** Null: every type. */
+    val types: List<NotificationType>? = null,
+    val enabled: Boolean? = null,
+)
+
+@Serializable
+public data class WebhookTestResult(
+    val delivered: Boolean,
+    val httpStatus: Int = 0,
+    val detail: String? = null,
+    val webhook: Webhook,
+)

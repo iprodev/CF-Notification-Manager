@@ -11,7 +11,7 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from notification_client import FeedSync, NotificationAPIError, NotificationClient  # noqa: E402
+from notification_client import FeedSync, NotificationAPIError, NotificationClient, verify_webhook  # noqa: E402
 
 BASE = os.environ.get("NM_BASE_URL")
 KEY = os.environ.get("NM_API_KEY")
@@ -32,6 +32,16 @@ class _Slow(http.server.BaseHTTPRequestHandler):
 
 
 class OfflineTests(unittest.TestCase):
+    def test_verify_webhook(self):
+        body = '{"event":"webhook.test","webhookId":"wh_1"}'
+        sig = "v1=1cd7bd9cb356ca83c08e98a2ff35196fc27ee87515a54432941cf5c4f20e461f"
+        self.assertTrue(verify_webhook("whsec_test-secret", body, "1700000000", sig, tolerance_seconds=0))
+        self.assertTrue(verify_webhook("whsec_test-secret", body.encode(), 1700000000, sig, tolerance_seconds=0))
+        self.assertFalse(verify_webhook("whsec_test-secret", body + " ", "1700000000", sig, tolerance_seconds=0))
+        self.assertFalse(verify_webhook("whsec_other", body, "1700000000", sig, tolerance_seconds=0))
+        self.assertFalse(verify_webhook("whsec_test-secret", body, "1700000000", sig))
+        self.assertFalse(verify_webhook("whsec_test-secret", body, None, sig, tolerance_seconds=0))
+
     def test_timeout_is_wrapped(self):
         server = http.server.HTTPServer(("127.0.0.1", 0), _Slow)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -216,6 +226,28 @@ class EndToEndTests(unittest.TestCase):
             time.sleep(0.5)
         self.assertIn("Later", titles)
         self.admin.delete_template(tpl)
+
+    def test_delivery_and_webhooks(self):
+        ch = uniq("pydlv")
+        n = self.admin.notify(ch, "Report", "Body", format="text")
+        self.reader.report_opened(ch, n.id)
+        self.reader.report_opened(ch, n.id, source="fcm")
+        report = self.admin.get_delivery(ch, n.id)
+        self.assertEqual(report["totals"]["opened"], 2)
+        self.assertEqual(report["transports"]["fcm"]["opened"], 1)
+
+        hook = self.admin.create_webhook("py", "json", "https://hooks.example.org/py", channels=[ch])
+        self.assertTrue(hook["secret"].startswith("whsec_"))
+        self.assertTrue(any(w["id"] == hook["id"] for w in self.admin.list_webhooks()))
+        updated = self.admin.update_webhook(hook["id"], types=["error"], rotate_secret=True)
+        self.assertEqual(updated["types"], ["error"])
+        self.assertNotEqual(updated["secret"], hook["secret"])
+        self.assertEqual(self.admin.get_webhook(hook["id"])["name"], "py")
+        self.assertIn("delivered", self.admin.test_webhook(hook["id"]))
+        self.admin.delete_webhook(hook["id"])
+        with self.assertRaises(NotificationAPIError) as ctx:
+            self.admin.get_webhook(hook["id"])
+        self.assertEqual(ctx.exception.status, 404)
 
 
 if __name__ == "__main__":

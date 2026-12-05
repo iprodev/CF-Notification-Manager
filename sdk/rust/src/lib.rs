@@ -377,6 +377,206 @@ pub struct TemplateVariable {
     pub required: bool,
 }
 
+/// Counters of one transport in a [`DeliveryReport`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct DeliveryCounts {
+    /// Accepted by the push service, Telegram or the webhook endpoint.
+    pub sent: u64,
+    /// Rejected, or still failing after the last retry.
+    pub failed: u64,
+    /// The device or subscription no longer existed and was removed.
+    pub removed: u64,
+    /// Waiting for another attempt.
+    pub retrying: u64,
+    /// Opens reported.
+    pub opened: u64,
+}
+
+/// Counters per transport.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeliveryTransports {
+    pub web_push: DeliveryCounts,
+    pub fcm: DeliveryCounts,
+    pub telegram: DeliveryCounts,
+    pub webhooks: DeliveryCounts,
+    /// Opens reported from lists in your UI.
+    pub inbox: DeliveryCounts,
+}
+
+/// How a notification was delivered.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryReport {
+    pub notification_id: String,
+    pub channel: String,
+    /// `sending` while messages are queued or waiting for a retry, then `done`.
+    pub status: String,
+    pub totals: DeliveryCounts,
+    pub transports: DeliveryTransports,
+}
+
+impl DeliveryReport {
+    pub fn is_done(&self) -> bool {
+        self.status == "done"
+    }
+}
+
+/// Where an open happened, for [`NotificationClient::report_opened`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenSource {
+    /// A list in your UI.
+    Inbox,
+    /// A tapped FCM notification in your app.
+    Fcm,
+    /// A clicked browser notification (the service worker reports these itself).
+    Webpush,
+}
+
+/// The kind of a [`Webhook`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookKind {
+    Discord,
+    Slack,
+    /// Your own server; requests are signed with [`Webhook::secret`] (see [`verify_webhook`]).
+    Json,
+}
+
+/// Posts new notifications to Discord, Slack or your own server.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Webhook {
+    pub id: String,
+    pub name: String,
+    pub kind: WebhookKind,
+    pub url: String,
+    pub channels: Vec<String>,
+    /// `None`: every type.
+    pub types: Option<Vec<NotificationType>>,
+    /// Signing secret (json webhooks only).
+    pub secret: Option<String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub failures: u32,
+    pub last_success_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<i64>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// A webhook to create.
+#[derive(Debug, Clone, Serialize)]
+pub struct NewWebhook {
+    pub name: String,
+    pub kind: WebhookKind,
+    pub url: String,
+    /// Channel names, prefixes ending in `*`, or `*` (default every channel).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<Vec<String>>,
+    /// `None`: every type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub types: Option<Vec<NotificationType>>,
+    pub enabled: bool,
+}
+
+impl NewWebhook {
+    pub fn new(name: impl Into<String>, kind: WebhookKind, url: impl Into<String>) -> Self {
+        Self { name: name.into(), kind, url: url.into(), channels: None, types: None, enabled: true }
+    }
+
+    pub fn channels<S: Into<String>>(mut self, channels: impl IntoIterator<Item = S>) -> Self {
+        self.channels = Some(channels.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn types(mut self, types: impl IntoIterator<Item = NotificationType>) -> Self {
+        self.types = Some(types.into_iter().collect());
+        self
+    }
+}
+
+/// Changes to a webhook; `None` fields stay as they are.
+#[derive(Debug, Clone, Default)]
+pub struct WebhookPatch {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub channels: Option<Vec<String>>,
+    /// `Some(None)`: every type again.
+    pub types: Option<Option<Vec<NotificationType>>>,
+    pub enabled: Option<bool>,
+    /// json webhooks: make a new signing secret.
+    pub rotate_secret: bool,
+}
+
+impl WebhookPatch {
+    fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        if let Some(v) = &self.name {
+            m.insert("name".into(), json!(v));
+        }
+        if let Some(v) = &self.url {
+            m.insert("url".into(), json!(v));
+        }
+        if let Some(v) = &self.channels {
+            m.insert("channels".into(), json!(v));
+        }
+        if let Some(v) = &self.types {
+            m.insert("types".into(), json!(v));
+        }
+        if let Some(v) = self.enabled {
+            m.insert("enabled".into(), json!(v));
+        }
+        if self.rotate_secret {
+            m.insert("rotateSecret".into(), json!(true));
+        }
+        Value::Object(m)
+    }
+}
+
+/// The answer of [`NotificationClient::test_webhook`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookTest {
+    pub delivered: bool,
+    /// 0 when no response arrived.
+    pub http_status: u16,
+    pub detail: Option<String>,
+    pub webhook: Webhook,
+}
+
+/// Checks a request from a json webhook: the raw `body` and the `X-Webhook-Timestamp` and
+/// `X-Webhook-Signature` headers. Requests older than `tolerance` are rejected
+/// (`Duration::ZERO` turns the age check off; 5 minutes is a good value).
+pub fn verify_webhook(secret: &str, body: &[u8], timestamp: &str, signature: &str, tolerance: Duration) -> bool {
+    use hmac::Mac;
+    let Ok(ts) = timestamp.trim().parse::<i64>() else { return false };
+    if secret.is_empty() {
+        return false;
+    }
+    if !tolerance.is_zero() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64);
+        match now {
+            Ok(now) if (now - ts).unsigned_abs() <= tolerance.as_secs() => {}
+            _ => return false,
+        }
+    }
+    let Ok(mut mac) = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()) else { return false };
+    mac.update(format!("{ts}.").as_bytes());
+    mac.update(body);
+    let expected: String = "v1="
+        .chars()
+        .chain(mac.finalize().into_bytes().iter().flat_map(|b| format!("{b:02x}").chars().collect::<Vec<_>>()))
+        .collect();
+    let given = signature.trim().as_bytes();
+    given.len() == expected.len() && given.iter().zip(expected.as_bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
 /// Where `broadcast` sends to.
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -754,6 +954,62 @@ impl NotificationClient {
     pub async fn delete_template(&self, name: &str) -> Result<(), Error> {
         self.request(reqwest::Method::DELETE, &["templates", name], &[], None, true, None).await?;
         Ok(())
+    }
+
+    // ─── Delivery reports ─────────────────────────────────────────────────────
+
+    /// Messages sent, failed, removed and retrying per transport, and the opens reported
+    /// (publish access to the channel).
+    pub async fn get_delivery(&self, channel: &str, id: &str) -> Result<DeliveryReport, Error> {
+        let res = self
+            .request(reqwest::Method::GET, &["notifications", channel, id, "delivery"], &[], None, true, None)
+            .await?;
+        parse(&res["data"])
+    }
+
+    /// Counts an open in the delivery report.
+    pub async fn report_opened(&self, channel: &str, id: &str, source: OpenSource) -> Result<(), Error> {
+        let body = json!({ "source": source });
+        self.request(reqwest::Method::POST, &["notifications", channel, id, "opened"], &[], Some(body), false, None)
+            .await?;
+        Ok(())
+    }
+
+    // ─── Webhooks (master API key) ────────────────────────────────────────────
+
+    pub async fn list_webhooks(&self) -> Result<Vec<Webhook>, Error> {
+        let res = self.request(reqwest::Method::GET, &["webhooks"], &[], None, true, None).await?;
+        parse(&res["data"])
+    }
+
+    /// Posts new notifications to Discord, Slack or your server (json, signed with `secret`).
+    pub async fn create_webhook(&self, webhook: &NewWebhook) -> Result<Webhook, Error> {
+        let body = serde_json::to_value(webhook).map_err(|e| Error::new("INVALID_BODY", e.to_string()))?;
+        let res = self.request(reqwest::Method::POST, &["webhooks"], &[], Some(body), true, None).await?;
+        parse(&res["data"])
+    }
+
+    pub async fn get_webhook(&self, id: &str) -> Result<Webhook, Error> {
+        let res = self.request(reqwest::Method::GET, &["webhooks", id], &[], None, true, None).await?;
+        parse(&res["data"])
+    }
+
+    /// Changes a webhook; turning it back on resets its failure count.
+    pub async fn update_webhook(&self, id: &str, patch: &WebhookPatch) -> Result<Webhook, Error> {
+        let res =
+            self.request(reqwest::Method::PATCH, &["webhooks", id], &[], Some(patch.to_json()), true, None).await?;
+        parse(&res["data"])
+    }
+
+    pub async fn delete_webhook(&self, id: &str) -> Result<(), Error> {
+        self.request(reqwest::Method::DELETE, &["webhooks", id], &[], None, true, None).await?;
+        Ok(())
+    }
+
+    /// Sends a test message now.
+    pub async fn test_webhook(&self, id: &str) -> Result<WebhookTest, Error> {
+        let res = self.request(reqwest::Method::POST, &["webhooks", id, "test"], &[], None, true, None).await?;
+        parse(&res["data"])
     }
 
     /// Describes the key in use: its scopes and channel patterns, or `admin`.

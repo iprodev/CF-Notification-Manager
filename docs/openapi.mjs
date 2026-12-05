@@ -86,7 +86,7 @@ export const spec = {
   openapi: '3.1.0',
   info: {
     title: 'Notification Manager API',
-    version: '2.3.0',
+    version: '2.4.0',
     description:
       'Self-hosted notification API on Cloudflare Workers. Publish with an API key; read public channels without one. ' +
       'Private channels and scoped keys (read / publish / manage, limited to channel patterns) control who can do what. ' +
@@ -105,6 +105,11 @@ export const spec = {
     { name: 'Push', description: 'Web Push (browsers, also on phones), FCM (native apps) and Telegram delivery.' },
     { name: 'Templates', description: 'Reusable notification content with {{variables}}.' },
     { name: 'Scheduled', description: 'Notifications sent later, once or on a repeating schedule.' },
+    {
+      name: 'Delivery',
+      description: 'Delivery reports per notification, and opens reported by apps, service workers and inboxes.',
+    },
+    { name: 'Webhooks', description: 'New notifications posted to Discord, Slack or any HTTPS endpoint (owner only).' },
     { name: 'Keys', description: 'Scoped API keys (master API key or panel session only).' },
     { name: 'Auth', description: 'Admin panel sessions.' },
     { name: 'Meta' },
@@ -294,6 +299,65 @@ export const spec = {
           401: errorRef('Unauthorized'),
           403: errorRef('Forbidden'),
           404: errorRef('NotFound'),
+        },
+      },
+    },
+    '/notifications/{channel}/{id}/delivery': {
+      get: {
+        tags: ['Delivery'],
+        operationId: 'getDelivery',
+        summary: 'Delivery report of a notification',
+        description:
+          'Messages sent, failed, removed (device gone) and waiting for a retry per transport, and the opens reported. ' +
+          'Available while the notification exists.',
+        ...scoped('publish'),
+        parameters: [channelParam, idParam],
+        responses: {
+          200: ok(ref('DeliveryReport')),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
+    },
+    '/notifications/{channel}/{id}/opened': {
+      post: {
+        tags: ['Delivery'],
+        operationId: 'reportOpened',
+        summary: 'Report that a notification was opened',
+        description:
+          'Call it when a user opens or taps a notification. The service worker (push-sw.js) does it for Web Push. ' +
+          'Any origin may call it; it is rate limited per IP. Private channels need a token that can read them. ' +
+          'The body is optional.',
+        security: optionalAuth,
+        parameters: [channelParam, idParam, tokenQuery],
+        requestBody: {
+          required: false,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  source: {
+                    type: 'string',
+                    enum: ['webpush', 'fcm', 'inbox'],
+                    default: 'inbox',
+                    description:
+                      'webpush: a browser notification; fcm: a native app notification; inbox: a list in your UI.',
+                  },
+                },
+              },
+              example: { source: 'fcm' },
+            },
+          },
+        },
+        responses: {
+          200: ok({ type: 'object', properties: { recorded: { const: true } } }),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          404: errorRef('NotFound'),
+          429: errorRef('RateLimited'),
         },
       },
     },
@@ -859,6 +923,111 @@ export const spec = {
         },
       },
     },
+    '/webhooks': {
+      get: {
+        tags: ['Webhooks'],
+        operationId: 'listWebhooks',
+        summary: 'List webhooks',
+        ...scoped('admin'),
+        responses: {
+          200: ok({ type: 'array', items: ref('Webhook') }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+        },
+      },
+      post: {
+        tags: ['Webhooks'],
+        operationId: 'createWebhook',
+        summary: 'Add a webhook',
+        description:
+          'Every new notification on a matching channel (and type) is posted to the URL. Discord and Slack get a formatted ' +
+          'message; json gets the whole notification, signed with the returned secret (see Webhook.secret). ' +
+          'Rate limits (429) and server errors are retried; a deleted webhook (404/410) or 20 rejected messages in a row ' +
+          'turn it off.',
+        ...scoped('admin'),
+        requestBody: jsonBody(ref('WebhookRequest'), {
+          name: 'Team alerts',
+          kind: 'discord',
+          url: 'https://discord.com/api/webhooks/123456789012345678/xxxxxxxx',
+          channels: ['shop-*'],
+          types: ['warning', 'error'],
+        }),
+        responses: {
+          201: ok(ref('Webhook'), undefined, 'Created'),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+        },
+      },
+    },
+    '/webhooks/{id}': {
+      get: {
+        tags: ['Webhooks'],
+        operationId: 'getWebhook',
+        summary: 'Get a webhook',
+        ...scoped('admin'),
+        parameters: [idParam],
+        responses: {
+          200: ok(ref('Webhook')),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
+      patch: {
+        tags: ['Webhooks'],
+        operationId: 'updateWebhook',
+        summary: 'Change a webhook',
+        description: 'Turning a webhook back on (enabled: true) resets its failure count. The kind cannot change.',
+        ...scoped('admin'),
+        parameters: [idParam],
+        requestBody: jsonBody(ref('WebhookPatch'), { enabled: true }),
+        responses: {
+          200: ok(ref('Webhook')),
+          400: errorRef('BadRequest'),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
+      delete: {
+        tags: ['Webhooks'],
+        operationId: 'deleteWebhook',
+        summary: 'Delete a webhook',
+        ...scoped('admin'),
+        parameters: [idParam],
+        responses: {
+          200: ok({ type: 'object', properties: { deleted: { const: true } } }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
+    },
+    '/webhooks/{id}/test': {
+      post: {
+        tags: ['Webhooks'],
+        operationId: 'testWebhook',
+        summary: 'Send a test message now',
+        description: 'The result is shown and remembered (lastSuccessAt / lastError) but never turns the webhook off.',
+        ...scoped('admin'),
+        parameters: [idParam],
+        responses: {
+          200: ok({
+            type: 'object',
+            properties: {
+              delivered: { type: 'boolean' },
+              httpStatus: { type: 'integer', description: '0 when no response arrived.' },
+              detail: { type: ['string', 'null'] },
+              webhook: ref('Webhook'),
+            },
+          }),
+          401: errorRef('Unauthorized'),
+          403: errorRef('Forbidden'),
+          404: errorRef('NotFound'),
+        },
+      },
+    },
     '/keys': {
       get: {
         tags: ['Keys'],
@@ -1052,7 +1221,110 @@ export const spec = {
               subscriptions: { type: 'integer' },
             },
           },
+          webhooks: { type: 'object', properties: { total: { type: 'integer' }, enabled: { type: 'integer' } } },
           pending: { type: 'object', properties: { jobs: { type: 'integer' }, retries: { type: 'integer' } } },
+        },
+      },
+      DeliveryCounts: {
+        type: 'object',
+        properties: {
+          sent: { type: 'integer', description: 'Accepted by the push service, Telegram or the webhook endpoint.' },
+          failed: { type: 'integer', description: 'Rejected, or still failing after the last retry.' },
+          removed: { type: 'integer', description: 'The device or subscription no longer existed and was removed.' },
+          retrying: { type: 'integer', description: 'Waiting for another attempt.' },
+          opened: { type: 'integer', description: 'Opens reported for this transport.' },
+        },
+      },
+      DeliveryReport: {
+        type: 'object',
+        properties: {
+          notificationId: { type: 'string' },
+          channel: { type: 'string' },
+          status: {
+            type: 'string',
+            enum: ['sending', 'done'],
+            description: 'sending while messages are queued or waiting for a retry.',
+          },
+          totals: ref('DeliveryCounts'),
+          transports: {
+            type: 'object',
+            properties: {
+              webPush: ref('DeliveryCounts'),
+              fcm: ref('DeliveryCounts'),
+              telegram: ref('DeliveryCounts'),
+              webhooks: ref('DeliveryCounts'),
+              inbox: { ...ref('DeliveryCounts'), description: 'Only opened: opens reported from lists in your UI.' },
+            },
+          },
+        },
+      },
+      Webhook: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', example: 'wh_Ab12Cd34Ef56' },
+          name: { type: 'string' },
+          kind: { type: 'string', enum: ['discord', 'slack', 'json'] },
+          url: { type: 'string' },
+          channels: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Channel names, prefixes ending in "*", or "*".',
+          },
+          types: { type: ['array', 'null'], items: ref('NotificationType'), description: 'Null: every type.' },
+          secret: {
+            type: ['string', 'null'],
+            description:
+              'json webhooks only. Each request has X-Webhook-Timestamp (Unix seconds) and X-Webhook-Signature: ' +
+              '"v1=" + hex HMAC-SHA256(secret, timestamp + "." + raw body). Also X-Webhook-Id and X-Webhook-Event.',
+          },
+          enabled: { type: 'boolean' },
+          failures: { type: 'integer', description: 'Rejected messages in a row; 20 turn the webhook off.' },
+          lastSuccessAt: { type: ['integer', 'null'] },
+          lastError: { type: ['string', 'null'] },
+          lastErrorAt: { type: ['integer', 'null'] },
+          createdAt: { type: 'integer' },
+          updatedAt: { type: 'integer' },
+        },
+      },
+      WebhookRequest: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['name', 'kind', 'url'],
+        properties: {
+          name: { type: 'string', minLength: 1, maxLength: 100 },
+          kind: {
+            type: 'string',
+            enum: ['discord', 'slack', 'json'],
+            description:
+              'discord: a Discord webhook URL; slack: a Slack incoming webhook URL; json: any public https URL.',
+          },
+          url: { type: 'string', maxLength: 2000 },
+          channels: {
+            type: 'array',
+            items: { type: 'string' },
+            minItems: 1,
+            maxItems: 50,
+            default: ['*'],
+            description: 'Channel names, prefixes ending in "*", or "*". Private channels included.',
+          },
+          types: {
+            type: ['array', 'null'],
+            items: ref('NotificationType'),
+            description: 'Omit or null for every type.',
+          },
+          enabled: { type: 'boolean', default: true },
+        },
+      },
+      WebhookPatch: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          name: { type: 'string', minLength: 1, maxLength: 100 },
+          url: { type: 'string', maxLength: 2000 },
+          channels: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 50 },
+          types: { type: ['array', 'null'], items: ref('NotificationType') },
+          enabled: { type: 'boolean' },
+          rotateSecret: { type: 'boolean', description: 'json webhooks: create a new signing secret.' },
         },
       },
       TelegramSubscription: {

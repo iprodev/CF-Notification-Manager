@@ -1,6 +1,6 @@
 # Notification Manager API
 
-A self-hosted notification service that runs on Cloudflare Workers. You publish notifications to **channels** with an API key. Websites, apps, WordPress plugins, scripts and AI agents read public channels without credentials, read private channels with a read-only key, and keep in sync with a single efficient request. New notifications can also be **pushed** to browsers and phones (Web Push), native apps (FCM) and **Telegram** chats, sent **later or on a repeating schedule**, and built from **templates** with variables.
+A self-hosted notification service that runs on Cloudflare Workers. You publish notifications to **channels** with an API key. Websites, apps, WordPress plugins, scripts and AI agents read public channels without credentials, read private channels with a read-only key, and keep in sync with a single efficient request. New notifications can also be **pushed** to browsers and phones (Web Push), native apps (FCM) and **Telegram** chats, posted to **Discord, Slack or your own server** (webhooks), sent **later or on a repeating schedule**, and built from **templates** with variables. Each notification has a **delivery report**: how many messages went out, failed or were opened.
 
 - **Base URL:** `{BASE_URL}` — every path below is relative to it.
 - **Machine-readable:** [`/openapi.json`](/openapi.json) (OpenAPI 3.1), [`/llms.txt`](/llms.txt) and [`/llms-full.txt`](/llms-full.txt).
@@ -19,6 +19,8 @@ A self-hosted notification service that runs on Cloudflare Workers. You publish 
 | Push | Delivery of each new notification to subscribed browsers (Web Push), native apps (FCM) and Telegram chats, even when no app is open. |
 | Template | Stored title, body, link and type with `{{variables}}`, filled in when sending. |
 | Scheduled notification | A notification published later, once or every hour, day, week or month. |
+| Webhook | A Discord, Slack or HTTPS address that receives every new notification on matching channels. |
+| Delivery report | Per notification: messages sent, failed, removed (device gone) and waiting for a retry per transport, and how often it was opened. |
 | Scoped key | A key (`nmk_…`) you create for one app or server, limited to some permissions (`read`, `publish`, `manage`) and some channels. Revocable at any time. |
 
 **Who can do what:** reading a public channel needs no token. Reading a private channel and everything that changes data needs `Authorization: Bearer <token>`. See [Access control](#access-control).
@@ -435,6 +437,70 @@ Owner links work for private channels too. `chatId` can also be `@channelusernam
 
 In groups, only administrators can change subscriptions. Messages show the type icon, the bold title, the plain-text body, the link and the channel name. A chat that blocks or removes the bot loses its self-made subscriptions; owner links stay and show the error in the panel. When a group becomes a supergroup, its links move to the new id automatically.
 
+### Webhooks (Discord, Slack, your server)
+
+Webhooks post every new notification on matching channels somewhere else. Only the owner (master key or panel session) manages them: they can forward private channels. Add them in the panel under **Menu → Webhooks**, or:
+
+```bash
+curl -X POST {BASE_URL}/webhooks -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"name": "Team alerts", "kind": "discord", "url": "https://discord.com/api/webhooks/…", "channels": ["shop-*"], "types": ["warning", "error"]}'
+```
+
+| `kind` | `url` | What arrives |
+|--------|-------|--------------|
+| `discord` | A Discord webhook URL (channel settings → Integrations → Webhooks) | An embed with the type icon, title, plain-text body, link, channel and time, in the type's colour. Mentions such as `@everyone` are never triggered. |
+| `slack` | A Slack incoming webhook URL (`https://hooks.slack.com/services/…`) | A header with the title, the plain-text body, and the channel and link. |
+| `json` | Any public `https` URL | The whole notification as JSON, signed (below). |
+
+`channels` takes names, prefixes ending in `*`, or `*` (the default); `types` limits the types (omit for all). `PATCH /webhooks/:id` changes a webhook (`"enabled": false` pauses it), `DELETE /webhooks/:id` removes it, and `POST /webhooks/:id/test` sends a test message and shows the answer.
+
+Rate limits (`429`, honouring `Retry-After`), timeouts and server errors are retried up to 5 times. A webhook that no longer exists (`404`/`410`, or `401`/`403` from Discord or Slack) is turned off at once, and any webhook is turned off after 20 rejected messages in a row. `lastError` shows why; turning it on again resets the count.
+
+**Signed JSON.** A `json` webhook gets a `secret` (`whsec_…`) when it is created. Every request carries:
+
+| Header | Value |
+|--------|-------|
+| `X-Webhook-Id` | The webhook id |
+| `X-Webhook-Event` | `notification.created`, or `webhook.test` for test messages |
+| `X-Webhook-Timestamp` | Unix seconds |
+| `X-Webhook-Signature` | `v1=` + hex HMAC-SHA256 of `<timestamp>.<raw body>`, keyed with the secret |
+
+The body is `{"event": "notification.created", "webhookId": "wh_…", "sentAt": <ms>, "notification": {…}}`. Check the signature over the raw body before parsing it, reject timestamps older than 5 minutes, and answer `2xx` quickly. Every SDK has `verifyWebhook()`. In Node.js without an SDK:
+
+```js
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+function verify(secret, rawBody, timestamp, signature) {
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false;
+  const expected = 'v1=' + createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');
+  return signature?.length === expected.length && timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+}
+```
+
+`PATCH /webhooks/:id` with `{"rotateSecret": true}` makes a new secret.
+
+### Delivery reports
+
+`GET /notifications/:channel/:id/delivery` (a key with `publish` access to the channel) answers while the notification exists:
+
+```json
+{
+  "notificationId": "…", "channel": "my-shop", "status": "done",
+  "totals": { "sent": 812, "failed": 3, "removed": 17, "retrying": 0, "opened": 95 },
+  "transports": {
+    "webPush":  { "sent": 640, "failed": 1, "removed": 15, "retrying": 0, "opened": 71 },
+    "fcm":      { "sent": 150, "failed": 0, "removed": 2,  "retrying": 0, "opened": 20 },
+    "telegram": { "sent": 20,  "failed": 2, "removed": 0,  "retrying": 0, "opened": 0 },
+    "webhooks": { "sent": 2,   "failed": 0, "removed": 0,  "retrying": 0, "opened": 0 },
+    "inbox":    { "sent": 0,   "failed": 0, "removed": 0,  "retrying": 0, "opened": 4 }
+  }
+}
+```
+
+`sent` means the push service, Telegram or the webhook accepted the message; `removed` counts devices and subscriptions that no longer existed and were deleted; `failed` counts rejections and messages still failing after the last retry. `status` is `sending` while messages are queued or waiting for a retry. In the panel, the chart icon on a notification shows the same report.
+
+**Opens** are reported to `POST /notifications/:channel/:id/opened` with an optional `{"source": "webpush" | "fcm" | "inbox"}` (default `inbox`). Any origin may call it, it is rate limited per IP, and private channels need a read key. The service worker reports clicks on browser notifications by itself (register it with `&opens=0` to turn that off). In apps, call `reportOpened(channel, id, source: fcm)` when the user taps a notification (both values are in the message `data`), and `reportOpened(channel, id)` when someone opens a notification in your own list. Each report is one request, so leave it out where requests are scarce.
+
 ## Efficient use
 
 A free Cloudflare account allows 100,000 Worker requests per day, and every API call counts once (the Durable Object behind it has its own, equal daily limit). Static files — the docs, the admin panel, `llms.txt`, `openapi.json` — are free and do not count. When a limit is reached, the API stops answering until 00:00 UTC, so a single badly written client can take the service down for everyone. These rules keep usage low:
@@ -605,7 +671,7 @@ Every error has the same shape:
 | `INVALID_CURSOR` | 400 | The list cursor is invalid or was created with a different `order`/`type`. |
 | `UNAUTHORIZED` | 401 | Missing, wrong, expired or revoked token, or wrong login. Read endpoints also return it for an invalid token. |
 | `FORBIDDEN` | 403 | The token is valid but its key lacks the scope or channel access this request needs. |
-| `NOT_FOUND` | 404 | The channel, notification or route does not exist. |
+| `NOT_FOUND` | 404 | The channel, notification, webhook or route does not exist. |
 | `METHOD_NOT_ALLOWED` | 405 | The path exists but not with this method; see the `Allow` header. |
 | `IDEMPOTENCY_CONFLICT` | 409 | An `Idempotency-Key` was reused with a different body. |
 | `PAYLOAD_TOO_LARGE` | 413 | The request body is larger than 64 KB. |
@@ -640,6 +706,8 @@ Every error has the same shape:
 | Push delivery | batches of up to 40 messages, about one batch per second |
 | Templates | 200; `vars` up to 50 values of 2,000 characters |
 | Scheduled notifications | 1,000 pending; first send within 366 days; repeats at most hourly |
+| Webhooks | 50; turned off after 20 rejected messages in a row; 10-second timeout |
+| Delivery reports | kept as long as the notification; one storage write per notification and transport per delivery batch, and one per reported open |
 
 Cloudflare's own free-plan limits apply on top: 100,000 Worker requests, 100,000 Durable Object requests, 5 million SQLite rows read and 100,000 rows written per day. See [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) and [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/).
 
@@ -653,7 +721,8 @@ If you are an automated agent using this API:
 4. **Errors:** on `400`, read `error.details` and fix the request rather than retrying it unchanged. `401` means the token is wrong, expired or revoked and `403` means it lacks a scope or channel: neither goes away by retrying. On `429`, wait `Retry-After` seconds. On `5xx`, retry with exponential backoff.
 5. Use `bodyText` when you pass notification content to a language model or show it as plain text.
 6. Never put secrets or passwords in notifications. Public channels are readable by anyone who knows their name; use private channels for anything else. `GET /auth/session` tells you what your key may do.
-7. To alert people rather than programs, publish normally: subscribers get it through Web Push, FCM and Telegram without extra calls. Use `/scheduled` instead of a timer of your own, and templates for messages you send often.
+7. To alert people rather than programs, publish normally: subscribers get it through Web Push, FCM, Telegram and webhooks without extra calls. Use `/scheduled` instead of a timer of your own, and templates for messages you send often.
+8. To check that a notification reached people, read `GET /notifications/:channel/:id/delivery` once it says `"status": "done"`; do not poll it in a loop.
 
 ## Client SDKs
 
@@ -699,7 +768,7 @@ const client = new NotificationClient('{BASE_URL}', { apiKey: 'nmk_…' }); // a
 
 FeedSync drops a channel's notifications when the channel is cleared, made private (`access_revoked`) or listed in `missing`, and `live()` stops with an `UNAUTHORIZED` error when the key is revoked.
 
-Publishing uses the same client with a `publish` key or the master key, on a server only: `notify`, `broadcast` (both accept a template and variables), `schedule`, `listScheduled`, `cancelScheduled`, `updateNotification`, `deleteNotification`, `clearChannel` and the channel methods (including `setChannelVisibility`). With the master key the SDKs also manage templates (`putTemplate`, `listTemplates`, `deleteTemplate`) and keys (`createKey`, `listKeys`, `revokeKey`). The JavaScript, Dart and Kotlin SDKs register native apps for FCM with `registerDevice`. Each SDK's README has the details.
+Publishing uses the same client with a `publish` key or the master key, on a server only: `notify`, `broadcast` (both accept a template and variables), `schedule`, `listScheduled`, `cancelScheduled`, `updateNotification`, `deleteNotification`, `clearChannel` and the channel methods (including `setChannelVisibility`). With the master key the SDKs also manage templates (`putTemplate`, `listTemplates`, `deleteTemplate`) and keys (`createKey`, `listKeys`, `revokeKey`). The JavaScript, Dart and Kotlin SDKs register native apps for FCM with `registerDevice`. Every SDK except WordPress reads delivery reports (`getDelivery`), reports opens (`reportOpened`), manages webhooks (`createWebhook`, `listWebhooks`, `updateWebhook`, `testWebhook`, `deleteWebhook`) and checks signed webhook requests (`verifyWebhook`). Each SDK's README has the details.
 
 ## Deploying your own copy
 
@@ -741,6 +810,14 @@ Settings live in `wrangler.jsonc` under `vars`:
 | `DEFAULT_CHANNEL_VISIBILITY` | `public` | Visibility of new channels, including those created by sending to a new name. Set `private` to make every new channel private. |
 
 Secrets: `UI_PASSWORD` enables the panel login and `API_KEY` is the master key for programmatic access (scoped keys are created from it or from the panel). The optional `TELEGRAM_BOT_TOKEN` enables Telegram and `FCM_SERVICE_ACCOUNT` (the service account JSON from Firebase) enables native app push; with GitHub Actions add them as repository secrets and the Deploy workflow sets them. Both need at least 8 characters; set them with `wrangler secret put` or through the GitHub workflow, never in `wrangler.jsonc`.
+
+## Changes in version 2.4
+
+- **Webhooks** to Discord, Slack and your own server (signed JSON): `GET`/`POST /webhooks`, `GET`/`PATCH`/`DELETE /webhooks/:id`, `POST /webhooks/:id/test`.
+- **Delivery reports:** `GET /notifications/:channel/:id/delivery`, and opens reported to `POST /notifications/:channel/:id/opened` (the service worker reports clicks).
+- `GET /push/stats` includes webhook counts.
+- SDKs: `getDelivery`, `reportOpened`, webhook methods and `verifyWebhook`.
+- Admin panel: **Menu → Webhooks**, and a delivery report on every notification.
 
 ## Changes in version 2.3
 

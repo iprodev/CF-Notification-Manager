@@ -117,3 +117,17 @@ await admin.schedule(
 ```
 
 `listScheduled()`, `getScheduled(id)`, `cancelScheduled(id)`, `listTemplates()` and `deleteTemplate(name)` complete the set.
+
+## Delivery reports and opens
+
+```dart
+// When the user taps a notification (message.data holds id and channel):
+FirebaseMessaging.onMessageOpenedApp.listen((m) =>
+    client.reportOpened(m.data['channel'] as String, m.data['id'] as String, source: OpenSource.fcm));
+
+// Server side:
+final report = await admin.getDelivery('my-shop', id);
+print('${report.totals.sent} sent, ${report.totals.opened} opened');
+```
+
+Webhooks (`createWebhook`, `listWebhooks`, `updateWebhook`, `testWebhook`, `deleteWebhook`) and `verifyWebhook()` for a Dart server are included too.

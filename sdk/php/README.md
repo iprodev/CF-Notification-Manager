@@ -62,3 +62,24 @@ $s = $admin->schedule([
 ]);
 $admin->cancelScheduled($s['id']);
 ```
+
+## Delivery reports and webhooks
+
+```php
+$report = $admin->getDelivery('my-shop', $id);          // $report['totals']['sent'], ['opened'] …
+$client->reportOpened('my-shop', $id);                   // an open in your own UI
+
+$hook = $admin->createWebhook(['name' => 'Backend', 'kind' => 'json', 'url' => 'https://api.example.com/hooks/notifications']);
+// keep $hook['secret'] on your server
+```
+
+Check json webhook requests:
+
+```php
+$body = file_get_contents('php://input');
+if (!NotificationClient::verifyWebhook($secret, $body, $_SERVER['HTTP_X_WEBHOOK_TIMESTAMP'] ?? null, $_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] ?? null)) {
+    http_response_code(401);
+    exit;
+}
+$event = json_decode($body, true);
+```

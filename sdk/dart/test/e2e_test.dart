@@ -230,5 +230,37 @@ void main() {
       expect(reg.id, startsWith('ps_'));
       expect(await admin.unregisterDevice(token), isTrue);
     });
+
+    test('delivery reports and webhooks', () async {
+      final ch = uniq();
+      final n = await admin.notify(channel: ch, title: 'Report', body: 'Body', format: 'text');
+      await reader.reportOpened(ch, n.id);
+      await reader.reportOpened(ch, n.id, source: OpenSource.fcm);
+      final report = await admin.getDelivery(ch, n.id);
+      expect(report.totals.opened, 2);
+      expect(report.fcm.opened, 1);
+
+      final hook = await admin
+          .createWebhook(name: 'dart', kind: WebhookKind.json, url: 'https://hooks.example.org/dart', channels: [ch]);
+      expect(hook.secret, startsWith('whsec_'));
+      final updated = await admin.updateWebhook(hook.id, types: [NotificationType.error], rotateSecret: true);
+      expect(updated.types, [NotificationType.error]);
+      expect(updated.secret, isNot(hook.secret));
+      expect((await admin.updateWebhook(hook.id, allTypes: true)).types, isNull);
+      expect((await admin.listWebhooks()).any((w) => w.id == hook.id), isTrue);
+      expect((await admin.testWebhook(hook.id)).delivered, isA<bool>());
+      await admin.deleteWebhook(hook.id);
+      await expectLater(
+          admin.getWebhook(hook.id), throwsA(isA<NotificationApiException>().having((e) => e.status, 'status', 404)));
+    });
   }, skip: base == null ? 'NM_BASE_URL not set' : false);
+
+  test('verifyWebhook checks the signature and the age', () {
+    const body = '{"event":"webhook.test","webhookId":"wh_1"}';
+    const sig = 'v1=1cd7bd9cb356ca83c08e98a2ff35196fc27ee87515a54432941cf5c4f20e461f';
+    expect(verifyWebhook('whsec_test-secret', body, '1700000000', sig, tolerance: Duration.zero), isTrue);
+    expect(verifyWebhook('whsec_test-secret', '$body ', '1700000000', sig, tolerance: Duration.zero), isFalse);
+    expect(verifyWebhook('whsec_other', body, '1700000000', sig, tolerance: Duration.zero), isFalse);
+    expect(verifyWebhook('whsec_test-secret', body, '1700000000', sig), isFalse);
+  });
 }

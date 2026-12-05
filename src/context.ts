@@ -19,6 +19,14 @@ export const HUB_NAME = 'main';
 /** RPC methods of the hub, typed with their plain return types. */
 export type HubClient = Pick<
   NotificationHub,
+  | 'deliveryReport'
+  | 'recordOpen'
+  | 'listWebhooks'
+  | 'getWebhook'
+  | 'createWebhook'
+  | 'updateWebhook'
+  | 'deleteWebhook'
+  | 'testWebhook'
   | 'putTemplate'
   | 'getTemplate'
   | 'listTemplates'

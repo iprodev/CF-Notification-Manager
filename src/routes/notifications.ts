@@ -1,10 +1,12 @@
 import { Hono } from 'hono';
+import { z } from 'zod';
 import { hub, type AppEnv } from '../context';
 import { assertScope, readerCred, requireAuth } from '../lib/auth';
 import { decodeCursor, encodeCursor } from '../lib/cursor';
 import { ApiError, ok, readJson, validationError } from '../lib/http';
 import { prepareBody } from '../lib/sanitize';
 import { feedQuerySchema, idSchema, listQuerySchema, patchSchema } from '../lib/schemas';
+import { OPEN_SOURCES } from '../push/delivery';
 import type { JsonObject, NotificationPatch } from '../types';
 import { parseChannel } from './channels';
 
@@ -107,7 +109,34 @@ notificationRoutes.get('/notifications/:channel/:id', async (c) => {
   return ok(c, read.value);
 });
 
-// ─── Authenticated writes ─────────────────────────────────────────────────────
+const openedSchema = z.strictObject({ source: z.enum(OPEN_SOURCES).default('inbox') });
+
+/**
+ * Counts an "opened" for the delivery report. Called by the service worker, apps and
+ * inboxes; open to every origin and rate limited like the public reads.
+ */
+notificationRoutes.post('/notifications/:channel/:id/opened', async (c) => {
+  const channel = parseChannel(c.req.param('channel'));
+  const id = parseId(c.req.param('id'));
+  const hasBody = (c.req.header('content-length') ?? '') !== '0' && !!c.req.header('content-type');
+  const parsed = openedSchema.safeParse(hasBody ? await readJson(c) : {});
+  if (!parsed.success) throw validationError(parsed.error);
+  const read = await hub(c.env).recordOpen(channel, id, parsed.data.source, await readerCred(c));
+  if (!read.ok) throw readDenied();
+  if (!read.value) throw new ApiError(404, 'NOT_FOUND', 'Notification not found');
+  return ok(c, { recorded: true });
+});
+
+// ─── Authenticated ────────────────────────────────────────────────────────────
+
+notificationRoutes.get('/notifications/:channel/:id/delivery', requireAuth('publish'), async (c) => {
+  const channel = parseChannel(c.req.param('channel'));
+  assertScope(c.get('principal'), 'publish', channel);
+  const id = parseId(c.req.param('id'));
+  const report = await hub(c.env).deliveryReport(channel, id);
+  if (!report) throw new ApiError(404, 'NOT_FOUND', 'Notification not found');
+  return ok(c, report);
+});
 
 notificationRoutes.patch('/notifications/:channel/:id', requireAuth('publish'), async (c) => {
   const channel = parseChannel(c.req.param('channel'));

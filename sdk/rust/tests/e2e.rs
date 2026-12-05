@@ -1,8 +1,8 @@
 //! End-to-end tests need NM_BASE_URL and NM_API_KEY (see sdk/e2e/run.sh); the others always run.
 
 use cf_notifications::{
-    Content, FeedSyncState, NewKey, NotificationClient, NotificationType, Patch, Repeat, ScheduleTarget, Scope, Target,
-    Visibility,
+    verify_webhook, Content, FeedSyncState, NewKey, NewWebhook, NotificationClient, NotificationType, OpenSource,
+    Patch, Repeat, ScheduleTarget, Scope, Target, Visibility, WebhookKind, WebhookPatch,
 };
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -274,4 +274,48 @@ async fn templates_and_scheduling() {
     }
     assert!(found, "the scheduled notification was published");
     admin.delete_template(&tpl).await.unwrap();
+}
+
+#[test]
+fn verify_webhook_checks_signature_and_age() {
+    let body = br#"{"event":"webhook.test","webhookId":"wh_1"}"#;
+    let sig = "v1=1cd7bd9cb356ca83c08e98a2ff35196fc27ee87515a54432941cf5c4f20e461f";
+    assert!(verify_webhook("whsec_test-secret", body, "1700000000", sig, Duration::ZERO));
+    assert!(!verify_webhook("whsec_test-secret", b"{}", "1700000000", sig, Duration::ZERO));
+    assert!(!verify_webhook("whsec_other", body, "1700000000", sig, Duration::ZERO));
+    assert!(!verify_webhook("whsec_test-secret", body, "1700000000", sig, Duration::from_secs(300)));
+    assert!(!verify_webhook("whsec_test-secret", body, "", sig, Duration::ZERO));
+}
+
+#[tokio::test]
+async fn delivery_and_webhooks() {
+    let Ok(base) = std::env::var("NM_BASE_URL") else { return };
+    let admin = NotificationClient::builder(&base).api_key(std::env::var("NM_API_KEY").unwrap()).build();
+    let reader = NotificationClient::new(&base);
+    let ch = uniq();
+    let n = admin.notify(&ch, Content::new("Report", "Body").text(), None).await.unwrap();
+    reader.report_opened(&ch, &n.id, OpenSource::Inbox).await.unwrap();
+    reader.report_opened(&ch, &n.id, OpenSource::Fcm).await.unwrap();
+    let report = admin.get_delivery(&ch, &n.id).await.unwrap();
+    assert_eq!(report.totals.opened, 2);
+    assert_eq!(report.transports.fcm.opened, 1);
+
+    let hook = admin
+        .create_webhook(
+            &NewWebhook::new("rs", WebhookKind::Json, "https://hooks.example.org/rs").channels([ch.as_str()]),
+        )
+        .await
+        .unwrap();
+    assert!(hook.secret.as_deref().unwrap().starts_with("whsec_"));
+    let patch =
+        WebhookPatch { types: Some(Some(vec![NotificationType::Error])), rotate_secret: true, ..Default::default() };
+    let updated = admin.update_webhook(&hook.id, &patch).await.unwrap();
+    assert_eq!(updated.types, Some(vec![NotificationType::Error]));
+    assert_ne!(updated.secret, hook.secret);
+    let all = admin.update_webhook(&hook.id, &WebhookPatch { types: Some(None), ..Default::default() }).await.unwrap();
+    assert_eq!(all.types, None);
+    assert!(admin.list_webhooks().await.unwrap().iter().any(|w| w.id == hook.id));
+    admin.test_webhook(&hook.id).await.unwrap();
+    admin.delete_webhook(&hook.id).await.unwrap();
+    assert_eq!(admin.get_webhook(&hook.id).await.unwrap_err().status, 404);
 }

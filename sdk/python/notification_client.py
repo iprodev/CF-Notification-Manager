@@ -26,6 +26,8 @@ Publish (server side):
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import socket
 import threading
@@ -47,7 +49,7 @@ __all__ = [
     "NotificationAPIError",
 ]
 
-SDK_VERSION = "2.3.0"
+SDK_VERSION = "2.4.0"
 NotificationType = Literal["info", "success", "warning", "error"]
 Visibility = Literal["public", "private"]
 Scope = Literal["read", "publish", "manage"]
@@ -439,6 +441,62 @@ class NotificationClient:
     def delete_template(self, name: str) -> None:
         self._request("DELETE", f"/templates/{_q(name)}", auth=True)
 
+    # ─── Delivery reports ─────────────────────────────────────────────────────
+
+    def get_delivery(self, channel: str, notification_id: str) -> Dict[str, Any]:
+        """Messages sent, failed, removed and retrying per transport, and the opens reported.
+
+        Needs a key with publish access to the channel.
+        """
+        return self._request("GET", f"/notifications/{_q(channel)}/{_q(notification_id)}/delivery", auth=True)["data"]
+
+    def report_opened(
+        self, channel: str, notification_id: str, source: Literal["inbox", "fcm", "webpush"] = "inbox"
+    ) -> None:
+        """Counts an open in the delivery report (e.g. when a user opens the notification in your app)."""
+        self._request("POST", f"/notifications/{_q(channel)}/{_q(notification_id)}/opened", {"source": source})
+
+    # ─── Webhooks (master API key) ────────────────────────────────────────────
+
+    def list_webhooks(self) -> List[Dict[str, Any]]:
+        return self._request("GET", "/webhooks", auth=True)["data"]
+
+    def create_webhook(
+        self,
+        name: str,
+        kind: Literal["discord", "slack", "json"],
+        url: str,
+        channels: Optional[Iterable[str]] = None,
+        types: Optional[Iterable[str]] = None,
+        enabled: bool = True,
+    ) -> Dict[str, Any]:
+        """Posts new notifications to Discord, Slack or your own server ("json", signed: keep `secret`).
+
+        `channels` holds names, prefixes ending in "*" or "*" (default every channel); `types` limits the types.
+        """
+        body: Dict[str, Any] = {"name": name, "kind": kind, "url": url, "enabled": enabled}
+        if channels is not None:
+            body["channels"] = list(channels)
+        if types is not None:
+            body["types"] = list(types)
+        return self._request("POST", "/webhooks", body, auth=True)["data"]
+
+    def get_webhook(self, webhook_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/webhooks/{_q(webhook_id)}", auth=True)["data"]
+
+    def update_webhook(self, webhook_id: str, **changes: Any) -> Dict[str, Any]:
+        """Changes name, url, channels, types (None: every type), enabled or rotateSecret=True."""
+        mapping = {"rotate_secret": "rotateSecret"}
+        body = {mapping.get(k, k): (list(v) if isinstance(v, (tuple, set)) else v) for k, v in changes.items()}
+        return self._request("PATCH", f"/webhooks/{_q(webhook_id)}", body, auth=True)["data"]
+
+    def delete_webhook(self, webhook_id: str) -> None:
+        self._request("DELETE", f"/webhooks/{_q(webhook_id)}", auth=True)
+
+    def test_webhook(self, webhook_id: str) -> Dict[str, Any]:
+        """Sends a test message now: {"delivered", "httpStatus", "detail", "webhook"}."""
+        return self._request("POST", f"/webhooks/{_q(webhook_id)}/test", auth=True)["data"]
+
     def session(self) -> Dict[str, Any]:
         """Describes the key in use: its scopes and channel patterns, or admin=True."""
         return self._request("GET", "/auth/session", auth=True)["data"]
@@ -530,6 +588,35 @@ class NotificationClient:
                 retry_after=retry_after,
             )
         return payload
+
+
+# ─── Webhook signatures ────────────────────────────────────────────────────────
+
+
+def verify_webhook(
+    secret: str,
+    body: Any,
+    timestamp: Any,
+    signature: Optional[str],
+    tolerance_seconds: int = 300,
+) -> bool:
+    """Checks a request from a "json" webhook.
+
+    Pass the raw body (bytes or str, as received) and the X-Webhook-Timestamp and
+    X-Webhook-Signature headers. Requests older than `tolerance_seconds` are rejected
+    (0 turns the age check off).
+    """
+    try:
+        ts = int(str(timestamp))
+    except (TypeError, ValueError):
+        return False
+    if not secret or not signature:
+        return False
+    if tolerance_seconds > 0 and abs(time.time() - ts) > tolerance_seconds:
+        return False
+    raw = body if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8")
+    mac = hmac.new(secret.encode("utf-8"), str(ts).encode("ascii") + b"." + bytes(raw), hashlib.sha256)
+    return hmac.compare_digest("v1=" + mac.hexdigest(), signature.strip())
 
 
 # ─── FeedSync ──────────────────────────────────────────────────────────────────

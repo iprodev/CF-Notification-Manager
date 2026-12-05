@@ -1,6 +1,6 @@
 [package]
 name = "cf-notifications"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Client for the Notification Manager API on Cloudflare Workers: incremental sync and publishing."
@@ -10,9 +10,11 @@ keywords = ["notifications", "cloudflare", "sdk", "client"]
 categories = ["api-bindings", "web-programming::http-client"]
 
 [dependencies]
+hmac = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]

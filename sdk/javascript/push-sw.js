@@ -9,11 +9,16 @@
  *
  * The SDK's subscribePush() does this for you. The deployment itself serves the same
  * file as /sw.js for its own subscribe page and admin panel.
+ *
+ * Clicks are reported to the API as opens (they appear in the delivery report).
+ * Add &opens=0 to the URL above to turn that off.
  */
 /* eslint-env serviceworker */
 'use strict';
 
-const API_BASE = new URL(self.location.href).searchParams.get('api') || self.location.origin;
+const PARAMS = new URL(self.location.href).searchParams;
+const API_BASE = PARAMS.get('api') || self.location.origin;
+const REPORT_OPENS = PARAMS.get('opens') !== '0';
 const STATE_CACHE = 'nm-push';
 const STATE_URL = '/__nm-push-state';
 
@@ -44,17 +49,40 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const target = event.notification.data && event.notification.data.url;
-  const url = target || self.registration.scope;
+  const data = event.notification.data || {};
+  const url = data.url || self.registration.scope;
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
-      for (const w of windows) {
-        if (w.url === url && 'focus' in w) return w.focus();
-      }
-      return self.clients.openWindow(url);
-    }),
+    Promise.all([
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
+        for (const w of windows) {
+          if (w.url === url && 'focus' in w) return w.focus();
+        }
+        return self.clients.openWindow(url);
+      }),
+      reportOpened(data),
+    ]),
   );
 });
+
+/** Counts the click in the notification's delivery report. Never fails the click. */
+async function reportOpened(data) {
+  if (!REPORT_OPENS || !data.id || !data.channel) return;
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    const saved = await (await caches.open(STATE_CACHE)).match(STATE_URL);
+    const state = saved ? await saved.json() : null;
+    if (state && state.token) headers.Authorization = 'Bearer ' + state.token;
+    const path = '/notifications/' + encodeURIComponent(data.channel) + '/' + encodeURIComponent(data.id) + '/opened';
+    await fetch(new URL(path, API_BASE), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ source: 'webpush' }),
+      keepalive: true,
+    });
+  } catch {
+    // offline or the notification has expired
+  }
+}
 
 // Browsers sometimes replace a subscription; subscribe again to the same channels.
 self.addEventListener('pushsubscriptionchange', (event) => {

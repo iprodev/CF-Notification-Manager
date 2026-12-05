@@ -73,3 +73,29 @@ s = admin.schedule(first, channel="team", title="Stand-up", body="In 10 minutes"
 admin.list_scheduled()
 admin.cancel_scheduled(s["id"])
 ```
+
+## Delivery reports and webhooks
+
+```python
+report = admin.get_delivery("my-shop", notification_id)
+print(report["totals"])          # sent, failed, removed, retrying, opened
+client.report_opened("my-shop", notification_id)          # an open in your own UI
+
+admin.create_webhook("Alerts", "discord", discord_url, channels=["shop-*"], types=["error"])
+hook = admin.create_webhook("Backend", "json", "https://api.example.com/hooks/notifications")
+# keep hook["secret"] on your server
+```
+
+Check json webhook requests with the raw body (Flask):
+
+```python
+from notification_client import verify_webhook
+
+@app.post("/hooks/notifications")
+def hook():
+    if not verify_webhook(SECRET, request.get_data(), request.headers.get("X-Webhook-Timestamp"),
+                          request.headers.get("X-Webhook-Signature")):
+        abort(401)
+    event = request.get_json()
+    return "", 204
+```
